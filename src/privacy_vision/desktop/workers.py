@@ -16,7 +16,7 @@ from .camera import CameraOptions, open_camera
 class WebcamWorker(QThread):
     """Tiến trình nền nhận luồng hình ảnh từ camera và thực thi pipeline bảo vệ quyền riêng tư."""
 
-    def __init__(self, config, camera, buffer, parent=None, camera_options=None, vcam_broadcaster=None):
+    def __init__(self, config, camera, buffer, parent=None, camera_options=None, vcam_broadcaster=None, pipeline_factory=None):
         """Khởi tạo worker camera.
 
         Args:
@@ -26,6 +26,7 @@ class WebcamWorker(QThread):
             parent: Đối tượng cha Qt.
             camera_options: Cấu hình tham số phần cứng CameraOptions (FPS, độ phân giải, phơi sáng).
             vcam_broadcaster: Bộ phát webcam ảo VirtualCamBroadcaster (Meet/Zoom).
+            pipeline_factory: Hàm tạo/lấy PrivacyPipeline (tùy chọn, hỗ trợ cache/pre-warm).
         """
         super().__init__(parent)
         self.session_id = uuid4().hex
@@ -34,20 +35,26 @@ class WebcamWorker(QThread):
         self.buffer = buffer
         self.camera_options = camera_options or CameraOptions()
         self.vcam_broadcaster = vcam_broadcaster
+        self.pipeline_factory = pipeline_factory
 
     def run(self):
         """Thực thi vòng lặp bắt khung hình và suy luận mô hình AI."""
         # Hỗ trợ monkeypatch linh hoạt trên window.run_session (để đảm bảo tương thích với các bài test)
         mod_win = sys.modules.get('privacy_vision.desktop.window')
         session_func = getattr(mod_win, 'run_session', run_session) if mod_win else run_session
+        kwargs = {
+            'capture_factory': partial(open_camera, options=self.camera_options),
+            'session_id': self.session_id,
+            'vcam_broadcaster': self.vcam_broadcaster,
+        }
+        if self.pipeline_factory is not None:
+            kwargs['pipeline_factory'] = self.pipeline_factory
         session_func(
             self.config,
             self.camera,
             self.buffer,
             self.isInterruptionRequested,
-            capture_factory=partial(open_camera, options=self.camera_options),
-            session_id=self.session_id,
-            vcam_broadcaster=self.vcam_broadcaster
+            **kwargs,
         )
 
 

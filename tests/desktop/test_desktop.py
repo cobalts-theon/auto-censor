@@ -65,6 +65,27 @@ def test_error_blanks_previous_preview(qapp,tmp_path):
     w.close()
 
 
+def test_pipeline_cache_reuses_loaded_pipeline_and_updates_config(qapp, tmp_path, monkeypatch):
+    import privacy_vision.pipeline as pmod
+    created = []
+    class FakePipeline:
+        def __init__(self, cfg):
+            self.config = cfg
+            self.device = 'cpu'
+            created.append(self)
+    monkeypatch.setattr(pmod, 'PrivacyPipeline', FakePipeline)
+    w = window.WebcamWindow(tmp_path)
+    cfg1 = w.create_pipeline_config()
+    p1 = w._get_or_create_pipeline(cfg1)
+    cfg2 = w.create_pipeline_config()
+    cfg2.mode = 'blur'
+    p2 = w._get_or_create_pipeline(cfg2)
+    assert p1 is p2
+    assert len(created) == 1
+    assert p2.config.mode == 'blur'
+    w.close()
+
+
 def test_document_quality_settings_do_not_upscale_plate(qapp,tmp_path,monkeypatch):
     factory=Mock()
     monkeypatch.setattr(window,'WebcamWorker',factory)

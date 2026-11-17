@@ -164,3 +164,59 @@ def test_flat_wall_rejected_while_content_document_accepted(tmp_path):
     cv2.circle(head_wall, (50, 50), 35, (40, 50, 70), -1)  # Head occupying top-left corner only
     assert _is_flat_background(head_wall) is True
 
+
+def test_noisy_shaded_wall_and_medium_wall_patch_rejected(tmp_path):
+    import cv2
+    from privacy_vision.pipeline import _is_flat_background
+
+    # Tường trắng có nhiễu ISO cao + bóng đổ ánh sáng loang chéo
+    rng = np.random.default_rng(7)
+    y_grad = np.linspace(185, 240, 240, dtype=np.float32)[:, None]
+    x_grad = np.linspace(-10, 15, 320, dtype=np.float32)[None, :]
+    base = np.repeat((y_grad + x_grad)[..., None], 3, axis=2)
+    shaded_wall = np.clip(base + rng.normal(0, 8.0, (240, 320, 3)), 0, 255).astype(np.uint8)
+    assert _is_flat_background(shaded_wall) is True
+
+    # Pipeline phải lọc được mảng tường cỡ vừa (7% khung hình, 5% < 7% < 12%)
+    ckpt = tmp_path / 'doc.pt'
+    ckpt.touch()
+    scene = np.clip(
+        np.repeat((np.linspace(195, 235, 360, dtype=np.float32)[:, None])[..., None], 3, axis=2)
+        + np.zeros((360, 640, 3), dtype=np.float32)
+        + rng.normal(0, 7.5, (360, 640, 3)),
+        0, 255,
+    ).astype(np.uint8)
+    # Vùng 140x120 = 16,800 px ~ 7.3% diện tích khung hình 640x360
+    wall_doc = Detection('document', 0, 'paper_document', 0.32, (200, 100, 340, 220))
+    cfg = PipelineConfig(
+        [],
+        document_redaction_mode='full',
+        document_detection_strategy='detector',
+        document_detector_config=DetectorConfig('document', ckpt, confidence=0.20),
+        max_document_area_ratio=0.45,
+    )
+    p = PrivacyPipeline(cfg, [], Mock(source='document', detect=Mock(return_value=[wall_doc])))
+    res = p.process(scene)
+    assert res.document_regions == []
+
+    # Tài liệu thật có chữ ở mức 7% khung hình vẫn phải được giữ lại
+    doc_scene = scene.copy()
+    for i, txt in enumerate(('HOP DONG LAO DONG', 'Ho ten: Nguyen Van A', 'CCCD: 079099001234', 'Ngay ky: 17/11/2026')):
+        cv2.putText(doc_scene, txt, (206, 125 + i * 22), cv2.FONT_HERSHEY_SIMPLEX, 0.35, (20, 20, 20), 1)
+    res_doc = p.process(doc_scene)
+    assert len(res_doc.document_regions) == 1
+
+    # paper_document lớn (tài liệu đưa sát camera) KHÔNG bị loại chỉ vì diện tích; tường lớn phẳng vẫn bị loại
+    close_doc = Detection('document', 0, 'paper_document', 0.35, (20, 20, 600, 340))
+    close_scene = scene.copy()
+    for i in range(10):
+        cv2.putText(close_scene, 'Ho ten: NGUYEN VAN A - CCCD 079099001234', (40, 60 + i * 28),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.6, (20, 20, 20), 1)
+    p_close = PrivacyPipeline(cfg, [], Mock(source='document', detect=Mock(return_value=[close_doc])))
+    assert len(p_close.process(close_scene).document_regions) == 1
+    assert p_close.process(scene).document_regions == []
+    card = Detection('document', 1, 'card_document', 0.25, (20, 20, 600, 340))
+    p_card = PrivacyPipeline(cfg, [], Mock(source='document', detect=Mock(return_value=[card])))
+    assert len(p_card.process(scene).document_regions) == 1
+
+

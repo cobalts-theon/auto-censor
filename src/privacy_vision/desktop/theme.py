@@ -11,97 +11,46 @@ from PySide6.QtWidgets import QApplication, QStyle
 
 
 def get_icon(name: str) -> QIcon:
-    """Tải hoặc tự động vẽ biểu tượng vector cho các nút chức năng trong ứng dụng.
-
-    Thứ tự ưu tiên:
-    1. Biểu tượng hệ thống chuẩn (System Theme Icon).
-    2. Biểu tượng chuẩn của Qt Style (QStyle.StandardPixmap).
-    3. Tự vẽ đồ họa vector chất lượng cao bằng QPainter nếu hệ thống không có sẵn.
-
-    Args:
-        name: Tên biểu tượng ('camera', 'folder', 'image', 'video', 'start', 'stop', 'record').
-
-    Returns:
-        Đối tượng QIcon hợp lệ sẵn sàng hiển thị trên giao diện.
-    """
-    theme_fallbacks = {
-        'camera': ['camera-photo', 'camera', 'camera-web'],
-        'folder': ['folder-open', 'folder', 'document-open'],
-        'image': ['image-x-generic', 'image', 'applications-graphics'],
-        'video': ['video-x-generic', 'video', 'applications-multimedia'],
-        'start': ['media-playback-start', 'media-play', 'player_play'],
-        'stop': ['media-playback-stop', 'media-stop', 'player_stop'],
-        'record': ['media-record'],
-    }
-    for theme_name in theme_fallbacks.get(name, [name]):
-        if QIcon.hasThemeIcon(theme_name):
-            icon = QIcon.fromTheme(theme_name)
-            if not icon.isNull():
-                return icon
-
-    app = QApplication.instance()
-    style = app.style() if app else None
-    if style:
-        sp_map = {
-            'camera': QStyle.StandardPixmap.SP_FileDialogDetailedView,
-            'folder': QStyle.StandardPixmap.SP_DirOpenIcon,
-            'image': QStyle.StandardPixmap.SP_FileDialogDetailedView,
-            'video': QStyle.StandardPixmap.SP_MediaPlay,
-            'start': QStyle.StandardPixmap.SP_MediaPlay,
-            'stop': QStyle.StandardPixmap.SP_MediaStop,
-            'record': QStyle.StandardPixmap.SP_DialogYesButton,
-        }
-        if name in sp_map:
-            icon = style.standardIcon(sp_map[name])
-            if not icon.isNull():
-                return icon
-
-    # Tự vẽ vector 32x32 mượt mà chống răng cưa (Antialiased Vector Rendering)
+    """Vẽ biểu tượng vector đơn sắc theo đúng màu chữ giao diện (#e4e4e7)."""
+    fg = QColor('#e4e4e7')
     pix = QPixmap(32, 32)
     pix.fill(Qt.GlobalColor.transparent)
     p = QPainter(pix)
     p.setRenderHint(QPainter.RenderHint.Antialiasing)
-    pen = QPen(QColor('#e4e4e7'), 2)
-    p.setPen(pen)
+    p.setPen(QPen(fg, 2.2, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
+    p.setBrush(Qt.BrushStyle.NoBrush)
 
     if name == 'camera':
-        p.setBrush(QBrush(QColor('#3f3f46')))
-        p.drawRoundedRect(QRectF(4, 8, 24, 18), 3, 3)
-        p.drawRoundedRect(QRectF(11, 4, 10, 5), 2, 2)
-        p.setBrush(QBrush(QColor('#18181b')))
-        p.drawEllipse(QRectF(10, 11, 12, 12))
+        p.drawRoundedRect(QRectF(4, 9, 24, 17), 3, 3)
+        p.drawRoundedRect(QRectF(11, 5, 10, 4), 1.5, 1.5)
+        p.drawEllipse(QRectF(11, 12.5, 10, 10))
     elif name == 'folder':
-        p.setBrush(QBrush(QColor('#eab308')))
-        p.setPen(QPen(QColor('#ca8a04'), 1.5))
-        p.drawRoundedRect(QRectF(4, 9, 24, 17), 2, 2)
-        p.drawRoundedRect(QRectF(4, 6, 11, 5), 2, 2)
+        p.drawRoundedRect(QRectF(4, 9, 24, 17), 2.5, 2.5)
+        p.drawRoundedRect(QRectF(4, 6, 11, 4), 1.5, 1.5)
     elif name == 'image':
-        p.setBrush(QBrush(QColor('#3f3f46')))
-        p.drawRoundedRect(QRectF(4, 5, 24, 22), 3, 3)
-        p.setBrush(QBrush(QColor('#e4e4e7')))
+        p.drawRoundedRect(QRectF(4, 6, 24, 20), 3, 3)
+        p.setBrush(fg)
         p.setPen(Qt.PenStyle.NoPen)
-        p.drawEllipse(QRectF(8, 9, 5, 5))
-        poly = QPolygonF([QPointF(6, 23), QPointF(14, 15), QPointF(19, 20), QPointF(23, 16), QPointF(26, 23)])
-        p.drawPolygon(poly)
+        p.drawEllipse(QRectF(8.5, 10, 4, 4))
+        p.drawPolygon(QPolygonF([QPointF(6.5, 23.5), QPointF(13.5, 15.5), QPointF(18.5, 20.5), QPointF(22.5, 16.5), QPointF(25.5, 23.5)]))
     elif name == 'video':
-        p.setBrush(QBrush(QColor('#3f3f46')))
-        p.drawRoundedRect(QRectF(4, 6, 17, 20), 3, 3)
-        p.setBrush(QBrush(QColor('#e4e4e7')))
-        poly = QPolygonF([QPointF(21, 11), QPointF(28, 7), QPointF(28, 25), QPointF(21, 21)])
-        p.drawPolygon(poly)
+        p.drawRoundedRect(QRectF(4, 7, 17, 18), 3, 3)
+        p.setBrush(fg)
+        p.setPen(Qt.PenStyle.NoPen)
+        p.drawPolygon(QPolygonF([QPointF(22, 11.5), QPointF(28, 7.5), QPointF(28, 24.5), QPointF(22, 20.5)]))
     elif name == 'start':
-        p.setBrush(QBrush(QColor('#22c55e')))
+        p.setBrush(fg)
         p.setPen(Qt.PenStyle.NoPen)
-        poly = QPolygonF([QPointF(8, 6), QPointF(26, 16), QPointF(8, 26)])
-        p.drawPolygon(poly)
+        p.drawPolygon(QPolygonF([QPointF(9, 6), QPointF(25, 16), QPointF(9, 26)]))
     elif name == 'stop':
-        p.setBrush(QBrush(QColor('#ef4444')))
+        p.setBrush(fg)
         p.setPen(Qt.PenStyle.NoPen)
-        p.drawRoundedRect(QRectF(7, 7, 18, 18), 3, 3)
+        p.drawRoundedRect(QRectF(8, 8, 16, 16), 2.5, 2.5)
     elif name == 'record':
-        p.setBrush(QBrush(QColor('#ef4444')))
-        p.setPen(Qt.PenStyle.NoPen)
         p.drawEllipse(QRectF(6, 6, 20, 20))
+        p.setBrush(fg)
+        p.setPen(Qt.PenStyle.NoPen)
+        p.drawEllipse(QRectF(11, 11, 10, 10))
     p.end()
     return QIcon(pix)
 

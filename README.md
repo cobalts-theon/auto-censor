@@ -14,21 +14,17 @@ project/
 │   ├── image_io.py             # Unicode I/O, ghi atomic
 │   ├── detectors/              # BaseDetector, YuNet, YOLO
 │   ├── processing/             # Bbox, gom giấy, tracking, redaction
-│   ├── desktop/                # Giao diện, worker, capture, cấu hình camera
+│   ├── desktop/                # Giao diện, worker, capture, media, cấu hình camera
 │   └── cli/                    # Xử lý ảnh và chẩn đoán camera
 ├── scripts/                    # Lệnh ngắn cho ảnh, benchmark, webcam
 ├── tests/
 │   ├── core/                   # Bbox, che, gom giấy, tracking, pipeline
-│   ├── desktop/                # Qt offscreen, worker/capture bằng mock
-│   ├── integration/            # Smoke test với ảnh/model thật, opt-in
-│   └── legacy/                 # Regression của thử nghiệm mặt cũ
-├── examples/face_webcam/       # Bản OpenCV cũ, giữ để tham khảo
-├── models/                     # Bốn checkpoint ứng dụng
-│   └── pretrained/             # yolo26n.pt gốc, không được pipeline tải
-├── configs/example.toml        # Minh họa cấu hình API, CLI không tự đọc
+│   ├── desktop/                # Qt offscreen, worker/capture/media bằng mock
+│   └── integration/            # Smoke test với ảnh/model thật, opt-in
+├── models/                     # Các checkpoint ứng dụng
 ├── docs/                       # Kiến trúc, chất lượng detection, kiểm thử
 ├── inputs/                     # Ảnh tự cung cấp, không đưa vào Git
-└── outputs/                    # Kết quả, không đưa vào Git
+└── outputs/                    # Kết quả (images, videos, recordings, snapshots), không đưa vào Git
 ```
 
 ## Cài đặt trên Fedora, Python 3.12

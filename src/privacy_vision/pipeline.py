@@ -3,6 +3,7 @@
 Kết hợp các mô hình nhận diện khuôn mặt, biển số xe, tài liệu/thẻ,
 áp dụng bộ lọc làm mờ (blur), che đen (blackout), hoặc làm mờ điểm ảnh (pixelate).
 """
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from time import perf_counter
 import math
@@ -15,10 +16,11 @@ from .processing.redaction import redact
 from .image_io import read_image, write_image
 
 
-def _is_flat_background(roi: np.ndarray) -> bool:
+def _is_flat_background(roi: np.ndarray, confidence: float = 1.0) -> bool:
     """Kiểm tra vùng ROI tài liệu có phải mảng tường trống, bảng trắng hoặc cửa không.
 
-    Tránh việc mô hình nhận diện nhầm nền trống là tài liệu giấy lớn (paper_document).
+    Kết hợp phân tích biên cạnh toàn cục/lưới 3x3 và mật độ nét mực tương phản cục bộ
+    để loại bỏ tường trắng có bóng đổ hoặc nhiễu sensor webcam.
     """
     h, w = roi.shape[:2]
     # Thẻ nhỏ ở xa (dưới 50x50) không bao giờ bị coi là bức tường
@@ -27,13 +29,25 @@ def _is_flat_background(roi: np.ndarray) -> bool:
     # Loại bỏ viền ngoài (10%) để tránh viền bóng đổ của tường/bàn ghế
     mx, my = max(2, int(w * 0.10)), max(2, int(h * 0.10))
     inner = roi[my:h - my, mx:w - mx]
-    if inner.size == 0 or np.all(inner == inner[0, 0]):
+    if inner.size == 0:
         return False
 
     # Phân tích nhanh trên ảnh thu nhỏ (120x90 chia đều cho lưới 3x3: 40x30)
-    small = cv2.resize(inner, (120, 90))
+    ih, iw = inner.shape[:2]
+    sy, sx = max(1, ih // 90), max(1, iw // 120)
+    # Lấy mẫu thưa xuống ~2x kích thước đích rồi INTER_AREA: giữ được việc lấy trung bình làm mịn
+    # nhiễu sensor (như bản đã kiểm chứng không nhận nhầm tường) nhưng rẻ hơn resize toàn ROI.
+    sy, sx = max(1, sy // 2), max(1, sx // 2)
+    small = cv2.resize(inner[::sy, ::sx], (120, 90), interpolation=cv2.INTER_AREA)
+    if np.all(small == small[0, 0]):
+        return False
     gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
     blurred = cv2.GaussianBlur(gray, (5, 5), 0)
+
+    # Tương phản nét chữ cục bộ: chữ/đường kẻ sắc nét lệch rõ so với nền 15x15 xung quanh
+    local_bg = cv2.GaussianBlur(gray, (15, 15), 0)
+    stroke_mask = cv2.absdiff(gray, local_bg) >= 22
+    stroke_ratio = float(np.count_nonzero(stroke_mask) / stroke_mask.size)
 
     # 1. Đo lường biên cạnh Canny và độ biến thiên Sobel toàn cục
     edges = cv2.Canny(blurred, 30, 85)
@@ -44,24 +58,29 @@ def _is_flat_background(roi: np.ndarray) -> bool:
     grad_mean = float(np.mean(grad_mag))
     lap_var = float(cv2.Laplacian(blurred, cv2.CV_64F).var())
 
-    # Trường hợp tường trơn: hầu như không có cạnh hoặc biến thiên độ sáng
-    if edge_density < 0.010 and grad_mean < 14.0 and lap_var < 10.0:
+    # Tường trơn hoặc tường có bóng đổ/nhiễu nhẹ nhưng không có nét chữ
+    if edge_density < 0.015 and grad_mean < 18.0 and lap_var < 25.0:
+        return True
+    if stroke_ratio < 0.005 and edge_density < 0.04:
         return True
 
     # 2. Kiểm tra phân bố không gian trên lưới 3x3
-    # Phát hiện trường hợp đối tượng nằm ở 1 góc và phần còn lại là tường trống > 50%
     flat_cells = 0
     cell_w, cell_h = 40, 30
     for r in range(3):
         for c in range(3):
-            c_edges = edges[r * cell_h:(r + 1) * cell_h, c * cell_w:(c + 1) * cell_w]
-            c_edge_ratio = np.count_nonzero(c_edges) / c_edges.size
-            c_grad = float(np.mean(grad_mag[r * cell_h:(r + 1) * cell_h, c * cell_w:(c + 1) * cell_w]))
-            c_lap = float(cv2.Laplacian(blurred[r * cell_h:(r + 1) * cell_h, c * cell_w:(c + 1) * cell_w], cv2.CV_64F).var())
-            if c_edge_ratio < 0.010 and c_grad < 14.0 and c_lap < 10.0:
+            ys, xs = slice(r * cell_h, (r + 1) * cell_h), slice(c * cell_w, (c + 1) * cell_w)
+            c_edge_ratio = np.count_nonzero(edges[ys, xs]) / (cell_w * cell_h)
+            c_stroke_ratio = np.count_nonzero(stroke_mask[ys, xs]) / (cell_w * cell_h)
+            c_grad = float(np.mean(grad_mag[ys, xs]))
+            c_lap = float(cv2.Laplacian(blurred[ys, xs], cv2.CV_64F).var())
+            is_smooth = c_edge_ratio < 0.015 and c_grad < 18.0 and c_lap < 25.0
+            no_strokes = c_stroke_ratio < 0.006 and c_edge_ratio < 0.030
+            if is_smooth or no_strokes:
                 flat_cells += 1
 
-    return flat_cells >= 5
+    min_flat_cells = 4 if confidence < 0.45 else 5
+    return flat_cells >= min_flat_cells
 
 
 class PrivacyPipeline:
@@ -85,6 +104,50 @@ class PrivacyPipeline:
             self.document_detector = DocumentDetector(self.config.document_detector_config, self.device)
         if [d.source for d in self.detectors] != [c.source for c in self.config.detectors]:
             raise ValueError("Mô hình được truyền vào phải khớp với cấu hình")
+        self._cpu_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="pv-face")
+
+    def _run_detector(self, detector, config, image: np.ndarray, w: int, h: int):
+        """Chạy một detector (kèm xoay thích ứng và lọc nền phẳng) trên khung hình."""
+        tick = perf_counter()
+        out = []
+        try:
+            rows = []
+            angles = self.config.document_rotations if detector.source in ('card', 'cccd', 'document') else (0,)
+            for angle in angles:
+                rotated = image if angle == 0 else np.ascontiguousarray(np.rot90(image, angle // 90))
+                found_angle = False
+                for d in detector.detect(rotated):
+                    if len(d.bbox) != 4 or not all(math.isfinite(v) for v in d.bbox) or d.bbox[2] <= d.bbox[0] or d.bbox[3] <= d.bbox[1]:
+                        raise ValueError('Tọa độ khung bao từ detector không hợp lệ')
+                    rows.append(replace(d, bbox=unrotate_box(d.bbox, w, h, angle),
+                                        metadata={**d.metadata, 'rotation_degrees': angle}))
+                    if d.confidence >= config.confidence:
+                        found_angle = True
+                # Xoay thích ứng: khi đã phát hiện ở góc hiện tại, dừng xoay tiếp để duy trì 30+ FPS
+                if detector.source == 'document' and found_angle:
+                    break
+
+            for d in rows:
+                if d.source != detector.source or not math.isfinite(d.confidence) or not 0 <= d.confidence <= 1:
+                    raise ValueError("Kết quả từ detector không hợp lệ")
+                if detector.source == 'document':
+                    from .detectors.document import DOCUMENT_CLASSES
+                    if d.class_name not in DOCUMENT_CLASSES:
+                        raise ValueError('Lớp tài liệu không được hỗ trợ')
+                box = normalize_box(d.bbox, w, h, 0 if detector.source == 'document' else self.config.margin)
+                if box and d.confidence >= config.confidence:
+                    # Chỉ kiểm tra nền phẳng đối với paper_document; KHÔNG BAO GIỜ loại bỏ card_document
+                    if detector.source == 'document' and d.class_name == 'paper_document':
+                        x1, y1, x2, y2 = box
+                        area_ratio = ((x2 - x1) * (y2 - y1)) / (w * h)
+                        # Không loại chỉ vì diện tích lớn: tài liệu đưa sát camera luôn chiếm phần lớn khung hình.
+                        # Chỉ loại khi nội dung vùng thực sự là nền phẳng (tường/bảng trắng).
+                        if area_ratio > 0.05 and _is_flat_background(image[y1:y2, x1:x2], d.confidence):
+                            continue
+                    out.append(replace(d, bbox=box))
+        except Exception as exc:
+            raise RuntimeError(f"Detector {detector.source} gặp sự cố; không xuất ảnh") from exc
+        return out, (perf_counter() - tick) * 1000
 
     def process(self, image: np.ndarray, tracker=None) -> PipelineResult:
         """Xử lý một khung hình: phát hiện đối tượng, theo dõi liên khung hình và làm mờ."""
@@ -98,47 +161,22 @@ class PrivacyPipeline:
         if self.config.document_detection_strategy != 'heuristic' and self.document_detector and self.config.document_detector_config:
             pairs.append((self.document_detector, self.config.document_detector_config))
 
-        for detector, config in pairs:
-            tick = perf_counter()
-            try:
-                rows = []
-                angles = self.config.document_rotations if detector.source in ('card', 'cccd', 'document') else (0,)
-                for angle in angles:
-                    rotated = image if angle == 0 else np.ascontiguousarray(np.rot90(image, angle // 90))
-                    found_angle = False
-                    for d in detector.detect(rotated):
-                        if len(d.bbox) != 4 or not all(math.isfinite(v) for v in d.bbox) or d.bbox[2] <= d.bbox[0] or d.bbox[3] <= d.bbox[1]:
-                            raise ValueError('Tọa độ khung bao từ detector không hợp lệ')
-                        rows.append(replace(d, bbox=unrotate_box(d.bbox, w, h, angle),
-                                            metadata={**d.metadata, 'rotation_degrees': angle}))
-                        if d.confidence >= config.confidence:
-                            found_angle = True
-                    # Xoay thích ứng: khi đã phát hiện ở góc hiện tại, dừng xoay tiếp để duy trì 30+ FPS
-                    if detector.source == 'document' and found_angle:
-                        break
-
-                for d in rows:
-                    if d.source != detector.source or not math.isfinite(d.confidence) or not 0 <= d.confidence <= 1:
-                        raise ValueError("Kết quả từ detector không hợp lệ")
-                    if detector.source == 'document':
-                        from .detectors.document import DOCUMENT_CLASSES
-                        if d.class_name not in DOCUMENT_CLASSES:
-                            raise ValueError('Lớp tài liệu không được hỗ trợ')
-                    box = normalize_box(d.bbox, w, h, 0 if detector.source == 'document' else self.config.margin)
-                    if box and d.confidence >= config.confidence:
-                        # Chỉ kiểm tra nền phẳng đối với paper_document chiếm diện tích lớn
-                        # KHÔNG BAO GIỜ loại bỏ card_document (thẻ ngân hàng, CCCD, GPLX)
-                        if detector.source == 'document' and d.class_name == 'paper_document':
-                            x1, y1, x2, y2 = box
-                            doc_area = (x2 - x1) * (y2 - y1)
-                            if doc_area > 0.12 * w * h:
-                                roi = image[y1:y2, x1:x2]
-                                if _is_flat_background(roi):
-                                    continue
-                        detections.append(replace(d, bbox=box))
-            except Exception as exc:
-                raise RuntimeError(f"Detector {detector.source} gặp sự cố; không xuất ảnh") from exc
-            timings[detector.source] = (perf_counter() - tick) * 1000
+        # Chạy YuNet CPU ('face') song song với các mô hình YOLO GPU để giấu độ trễ CPU
+        face_pair = next(((d, c) for d, c in pairs if d.source == 'face'), None)
+        other_pairs = [(d, c) for d, c in pairs if d.source != 'face']
+        if face_pair is not None and other_pairs:
+            face_future = self._cpu_executor.submit(self._run_detector, face_pair[0], face_pair[1], image, w, h)
+            other_results = {d.source: self._run_detector(d, c, image, w, h) for d, c in other_pairs}
+            other_results['face'] = face_future.result()
+            for d, _ in pairs:
+                det_rows, elapsed_ms = other_results[d.source]
+                detections.extend(det_rows)
+                timings[d.source] = elapsed_ms
+        else:
+            for detector, config in pairs:
+                det_rows, elapsed_ms = self._run_detector(detector, config, image, w, h)
+                detections.extend(det_rows)
+                timings[detector.source] = elapsed_ms
 
         timings["inference"] = (perf_counter() - start) * 1000
         tick = perf_counter()

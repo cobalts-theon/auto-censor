@@ -2,18 +2,19 @@
 
 Điều khiển thời gian thực hệ thống che mờ camera/video với khả năng tùy chỉnh linh hoạt:
 - Đối tượng bảo vệ: khuôn mặt, biển số xe, căn cước công dân, tài liệu và thẻ.
-- Hiệu ứng che: pixelate (hạt vuông tùy chỉnh kích thước), blur (làm mờ mượt), blackout (che đen).
-- Tính năng mở rộng: chụp ảnh snapshot, ghi video mp4, phát webcam ảo (Virtual Camera Meet/Zoom),
-  xử lý ảnh và video ngoại tuyến hàng loạt.
+- Hiệu ứng che: pixelate, blur, blackout.
+- Tính năng mở rộng: chụp ảnh snapshot, ghi video mp4, phát webcam ảo (Virtual Camera),
+  xử lý ảnh và video ngoại tuyến.
 """
 from datetime import datetime
 from pathlib import Path
+import threading
 from time import perf_counter
 import cv2
 import numpy as np
 
 from PySide6.QtCore import Qt, QTimer, QUrl, QSize
-from PySide6.QtGui import QImage, QPixmap, QDesktopServices, QIcon
+from PySide6.QtGui import QPixmap, QDesktopServices
 from PySide6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
     QLabel, QPushButton, QCheckBox, QComboBox, QSpinBox, QDoubleSpinBox,
@@ -23,11 +24,27 @@ from PySide6.QtWidgets import (
 from privacy_vision.config import PipelineConfig, DetectorConfig, MODEL_FILES
 from .session import PreviewBuffer, run_session
 from .camera import CameraOptions, open_camera
+from .media import VideoRecorder, bgr_to_qimage, save_snapshot
 from privacy_vision.virtualcam import check_virtual_cam_support, VirtualCamBroadcaster
 
-# Tái xuất khẩu (re-export) từ các module con để đảm bảo tính tương thích ngược hoàn toàn
+# Tái xuất khẩu (re-export) từ các module con để đảm bảo tương thích ngược
 from .theme import get_icon, DARK_STYLESHEET
 from .workers import WebcamWorker, VideoFileWorker
+
+
+def _v_separator() -> QFrame:
+    sep = QFrame()
+    sep.setFrameShape(QFrame.Shape.VLine)
+    sep.setStyleSheet('color: #3f3f46; max-height: 24px;')
+    return sep
+
+
+def _make_button(text: str, icon_name: str, enabled: bool = True) -> QPushButton:
+    btn = QPushButton(text)
+    btn.setIcon(get_icon(icon_name))
+    btn.setIconSize(QSize(18, 18))
+    btn.setEnabled(enabled)
+    return btn
 
 
 class WebcamWindow(QMainWindow):
@@ -45,20 +62,17 @@ class WebcamWindow(QMainWindow):
         self.gui_fps = 0.0
         self.document_checkpoint = None
         self.buffer = PreviewBuffer()
-
-        # Trạng thái chụp ảnh snapshot và ghi video
         self.last_frame = None
-        self.is_recording = False
-        self.video_writer = None
-        self.record_frames = 0
-        self.record_start_time = 0.0
-        self.record_path = None
+        self.recorder = VideoRecorder()
+        self._pipeline_lock = threading.Lock()
+        self._cached_pipeline_key = None
+        self._cached_pipeline = None
+        self._prewarm_stop = threading.Event()
 
-        # Trạng thái Virtual Camera (pyvirtualcam / Google Meet / Zoom)
         self.vcam_support = check_virtual_cam_support()
         self.vcam_broadcaster = VirtualCamBroadcaster(
             device=self.vcam_support.get('device'),
-            enabled=False
+            enabled=False,
         )
 
         self.setWindowTitle('PrivacyVision — Hệ thống che mờ bảo vệ dữ liệu nhạy cảm')
@@ -71,18 +85,73 @@ class WebcamWindow(QMainWindow):
         main_layout.setContentsMargins(12, 12, 12, 12)
         main_layout.setSpacing(10)
 
-        # =========================================================================
-        # 1. KHU VỰC TRÊN: PREVIEW (TRÁI) & BẢNG CẤU HÌNH AI (PHẢI)
-        # =========================================================================
         top_split = QHBoxLayout()
         top_split.setSpacing(12)
+        top_split.addWidget(self._build_preview_panel(), 3)
+        top_split.addWidget(self._build_settings_panel(), 2)
+        main_layout.addLayout(top_split, 1)
+        main_layout.addWidget(self._build_bottom_deck(default_camera))
 
-        # --- BÊN TRÁI: MÀN HÌNH CAMERA / XEM TRƯỚC ---
-        preview_box = QWidget()
-        prev_layout = QVBoxLayout(preview_box)
-        prev_layout.setContentsMargins(0, 0, 0, 0)
-        prev_layout.setSpacing(4)
+        self._build_hidden_compat_controls()
+        self._init_document_checkpoint()
+        self._connect_signals()
 
+        self.timer = QTimer(self)
+        self.timer.timeout.connect(self.refresh)
+        self.timer.start(10)
+        self._start_prewarm()
+
+    @staticmethod
+    def _pipeline_key(config: PipelineConfig):
+        doc = config.document_detector_config
+        return (
+            config.device,
+            tuple((d.source, str(d.checkpoint), d.imgsz, d.classes) for d in config.detectors),
+            (str(doc.checkpoint), doc.imgsz, doc.classes) if doc else None,
+        )
+
+    def _get_or_create_pipeline(self, config: PipelineConfig):
+        """Tái sử dụng PrivacyPipeline đã nạp & warmup nếu cùng bộ model/device."""
+        from privacy_vision.pipeline import PrivacyPipeline
+        key = self._pipeline_key(config)
+        with self._pipeline_lock:
+            if self._cached_pipeline is not None and self._cached_pipeline_key == key:
+                self._cached_pipeline.config = config
+                return self._cached_pipeline
+            pipeline = PrivacyPipeline(config)
+            if getattr(pipeline, 'device', 'cpu') != 'cpu':
+                pipeline.process(np.zeros((360, 640, 3), dtype=np.uint8))
+            self._cached_pipeline = pipeline
+            self._cached_pipeline_key = key
+            return pipeline
+
+    def _start_prewarm(self):
+        """Nạp và warmup model AI ngầm ngay khi mở app để bấm Bắt đầu là chạy ngay."""
+        if not (self.models_dir / MODEL_FILES['face']).is_file():
+            return
+        try:
+            cfg = self.create_pipeline_config()
+        except (ValueError, OSError):
+            return
+
+        def _warm():
+            if not self._prewarm_stop.is_set():
+                try:
+                    self._get_or_create_pipeline(cfg)
+                except Exception:
+                    pass
+
+        threading.Thread(target=_warm, name='pv-prewarm', daemon=True).start()
+
+    @property
+    def is_recording(self) -> bool:
+        return self.recorder.is_recording
+
+    def _build_preview_panel(self) -> QWidget:
+        box = QWidget()
+        layout = QVBoxLayout(box)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(4)
         self.preview = QLabel('Chưa bật camera hoặc chưa tải tệp')
         self.preview.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.preview.setMinimumSize(540, 380)
@@ -90,176 +159,120 @@ class WebcamWindow(QMainWindow):
             'background-color: #09090b; color: #a1a1aa; border: 2px solid #27272a; '
             'border-radius: 8px; font-size: 14px; font-weight: 500;'
         )
-        prev_layout.addWidget(self.preview, 1)
-        top_split.addWidget(preview_box, 3)
+        layout.addWidget(self.preview, 1)
+        return box
 
-        # --- BÊN PHẢI: BẢNG CẤU HÌNH AI & TÍNH NĂNG ĐẦY ĐỦ ---
-        right_panel = QWidget()
-        right_layout = QVBoxLayout(right_panel)
-        right_layout.setContentsMargins(0, 0, 0, 0)
-        right_layout.setSpacing(8)
+    def _build_settings_panel(self) -> QWidget:
+        panel = QWidget()
+        layout = QVBoxLayout(panel)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(8)
 
-        # --- Nhóm 1: Đối tượng Nhận diện ---
-        grp_detectors = QGroupBox('🎯 Đối tượng Nhận diện')
-        det_layout = QVBoxLayout(grp_detectors)
+        # 1. Đối tượng Nhận diện
+        grp_det = QGroupBox('Đối tượng Nhận diện')
+        det_layout = QVBoxLayout(grp_det)
         det_layout.setSpacing(5)
-
-        checks_layout = QVBoxLayout()
-        checks_layout.setSpacing(4)
         self.checks = {}
-
-        self.check_face = QCheckBox('Khuôn mặt (Face)')
-        self.check_face.setChecked(True)
-        checks_layout.addWidget(self.check_face)
-        self.checks['face'] = self.check_face
-
-        self.check_plate = QCheckBox('Biển số xe (Plate)')
-        self.check_plate.setChecked(True)
-        checks_layout.addWidget(self.check_plate)
-        self.checks['plate'] = self.check_plate
-
-        self.check_doc = QCheckBox('Giấy tờ & Thẻ (CCCD, ATM, Bằng lái)')
-        self.check_doc.setChecked(True)
-        checks_layout.addWidget(self.check_doc)
-        self.checks['document'] = self.check_doc
-
-        # Khóa tương thích ngược cho bộ test cũ (ẩn đi trên giao diện)
-        self.check_card = QCheckBox('Thẻ ATM / Card')
-        self.check_card.setChecked(True)
-        self.check_card.hide()
-        self.checks['card'] = self.check_card
-
-        self.check_cccd = QCheckBox('CCCD')
-        self.check_cccd.setChecked(True)
-        self.check_cccd.hide()
-        self.checks['cccd'] = self.check_cccd
-
-        det_layout.addLayout(checks_layout)
+        for key, label, visible in (
+            ('face', 'Khuôn mặt (Face)', True),
+            ('plate', 'Biển số xe (Plate)', True),
+            ('document', 'Giấy tờ và Thẻ (CCCD, ATM, Bằng lái)', True),
+            ('card', 'Thẻ ATM / Card', False),
+            ('cccd', 'CCCD', False),
+        ):
+            chk = QCheckBox(label)
+            chk.setChecked(True)
+            if visible:
+                det_layout.addWidget(chk)
+            else:
+                chk.hide()
+            self.checks[key] = chk
+        self.check_face = self.checks['face']
+        self.check_plate = self.checks['plate']
+        self.check_doc = self.checks['document']
+        self.check_card = self.checks['card']
+        self.check_cccd = self.checks['cccd']
 
         row_conf = QHBoxLayout()
         row_conf.addWidget(QLabel('Độ nhạy AI (Conf):'))
         self.document_confidence = QDoubleSpinBox()
-        self.document_confidence.setRange(.05, .95)
-        self.document_confidence.setSingleStep(.05)
-        self.document_confidence.setValue(.20)
+        self.document_confidence.setRange(0.05, 0.95)
+        self.document_confidence.setSingleStep(0.05)
+        self.document_confidence.setValue(0.20)
+        self.document_confidence.setToolTip('Số thấp bắt nhạy hơn; số cao tăng độ chuẩn xác')
         row_conf.addWidget(self.document_confidence)
         det_layout.addLayout(row_conf)
+        layout.addWidget(grp_det)
 
-        lbl_conf_help = QLabel('ℹ️ Số thấp bắt nhạy hơn; số cao tăng độ chuẩn xác')
-        lbl_conf_help.setStyleSheet('color: #a1a1aa; font-size: 11px;')
-        det_layout.addWidget(lbl_conf_help)
-
-        right_layout.addWidget(grp_detectors)
-
-        # --- Nhóm 2: Hiệu ứng Che Bảo Vệ ---
-        grp_effect = QGroupBox('🎨 Hiệu ứng Che')
-        effect_layout = QVBoxLayout(grp_effect)
-        effect_layout.setSpacing(5)
-
+        # 2. Hiệu ứng Che
+        grp_eff = QGroupBox('Hiệu ứng Che')
+        eff_layout = QVBoxLayout(grp_eff)
+        eff_layout.setSpacing(6)
         row_mode = QHBoxLayout()
         row_mode.addWidget(QLabel('Kiểu che:'))
         self.mode = QComboBox()
         self.mode.addItems(['pixelate', 'black', 'blur'])
+        self.mode.setToolTip('pixelate: hạt vuông | blur: làm mờ | black: che đen')
         row_mode.addWidget(self.mode)
-        effect_layout.addLayout(row_mode)
+        eff_layout.addLayout(row_mode)
 
-        lbl_mode_help = QLabel('ℹ️ pixelate: hạt vuông | blur: làm mờ mượt | black: che đen')
-        lbl_mode_help.setStyleSheet('color: #a1a1aa; font-size: 11px;')
-        effect_layout.addWidget(lbl_mode_help)
-
-        # Container độ to hạt che (Tự động ẩn đi khi chọn black hoặc blur)
         self.row_pixel_widget = QWidget()
         row_pixel = QHBoxLayout(self.row_pixel_widget)
         row_pixel.setContentsMargins(0, 0, 0, 0)
         row_pixel.addWidget(QLabel('Độ to hạt che:'))
         self.pixel_size = QSpinBox()
-        self.pixel_size.setRange(4, 64)
+        self.pixel_size.setRange(10, 64)
         self.pixel_size.setSingleStep(4)
         self.pixel_size.setValue(16)
         self.pixel_size.setSuffix(' px')
-        row_pixel.addWidget(self.pixel_size)
-
         self.pixel_size_slider = QSlider(Qt.Orientation.Horizontal)
-        self.pixel_size_slider.setRange(4, 64)
+        self.pixel_size_slider.setRange(10, 64)
         self.pixel_size_slider.setSingleStep(4)
         self.pixel_size_slider.setValue(16)
+        self.pixel_size_slider.setToolTip('Kéo thanh trượt để phóng to hoặc thu nhỏ hạt pixel')
         self.pixel_size_slider.valueChanged.connect(self.pixel_size.setValue)
         self.pixel_size.valueChanged.connect(self.pixel_size_slider.setValue)
+        row_pixel.addWidget(self.pixel_size)
         row_pixel.addWidget(self.pixel_size_slider)
-        effect_layout.addWidget(self.row_pixel_widget)
+        eff_layout.addWidget(self.row_pixel_widget)
+        layout.addWidget(grp_eff)
 
-        self.lbl_pixel_help = QLabel('ℹ️ Kéo thanh trượt để phóng to hoặc thu nhỏ hạt pixel')
-        self.lbl_pixel_help.setStyleSheet('color: #a1a1aa; font-size: 11px;')
-        effect_layout.addWidget(self.lbl_pixel_help)
-
-        right_layout.addWidget(grp_effect)
-
-        # --- Nhóm 3: Chế độ Khung & Nhãn Nhận diện ---
-        grp_frame = QGroupBox('📦 Chế độ Khung & Nhãn Nhận diện')
+        # 3. Hiển thị
+        grp_frame = QGroupBox('Hiển thị')
         frame_layout = QVBoxLayout(grp_frame)
-        frame_layout.setSpacing(5)
-
-        self.show_boxes_check = QCheckBox('Hiển thị khung & nhãn nhận diện (AI Boxes)')
-        self.show_boxes_check.setChecked(False)
+        frame_layout.setSpacing(6)
+        self.show_boxes_check = QCheckBox('Hiển thị khung và nhãn nhận diện (AI Boxes)')
+        self.show_boxes_check.setToolTip('Vẽ khung chữ nhật và tên nhãn AI trực tiếp lên màn hình')
         frame_layout.addWidget(self.show_boxes_check)
+        layout.addWidget(grp_frame)
 
-        lbl_boxes_help = QLabel('ℹ️ Vẽ khung chữ nhật và tên nhãn AI trực tiếp lên màn hình')
-        lbl_boxes_help.setStyleSheet('color: #a1a1aa; font-size: 11px;')
-        frame_layout.addWidget(lbl_boxes_help)
-
-        row_f_mode = QHBoxLayout()
-        row_f_mode.addWidget(QLabel('Phạm vi che khung:'))
-        self.doc_frame_combo = QComboBox()
-        self.doc_frame_combo.addItems(['Che toàn bộ khung thẻ', 'Chỉ che vùng chữ thông tin'])
-        row_f_mode.addWidget(self.doc_frame_combo)
-        frame_layout.addLayout(row_f_mode)
-
-        lbl_f_mode_help = QLabel('ℹ️ Che kín toàn bộ phôi thẻ hoặc chỉ che các vùng chữ')
-        lbl_f_mode_help.setStyleSheet('color: #a1a1aa; font-size: 11px;')
-        frame_layout.addWidget(lbl_f_mode_help)
-
-        right_layout.addWidget(grp_frame)
-
-        # --- Nhóm 4: Bảng Thống kê Đối tượng Đang phát hiện ---
-        grp_stats = QGroupBox('📊 Bảng Thống kê Đối tượng Đang phát hiện')
+        # 4. Bảng Thống kê
+        grp_stats = QGroupBox('Bảng Thống kê Đối tượng Đang phát hiện')
         stats_layout = QVBoxLayout(grp_stats)
-        stats_layout.setSpacing(4)
-
         table_frame = QFrame()
         table_frame.setStyleSheet('background-color: #121214; border: 1px solid #27272a; border-radius: 6px;')
-        table_grid = QGridLayout(table_frame)
-        table_grid.setContentsMargins(8, 6, 8, 6)
-        table_grid.setSpacing(6)
-
-        table_grid.addWidget(QLabel('Khuôn mặt:'), 0, 0)
-        self.tbl_face = QLabel('0')
-        self.tbl_face.setAlignment(Qt.AlignmentFlag.AlignRight)
-        self.tbl_face.setStyleSheet('font-weight: bold; color: #f4f4f5;')
-        table_grid.addWidget(self.tbl_face, 0, 1)
-
-        table_grid.addWidget(QLabel('Biển số xe:'), 1, 0)
-        self.tbl_plate = QLabel('0')
-        self.tbl_plate.setAlignment(Qt.AlignmentFlag.AlignRight)
-        self.tbl_plate.setStyleSheet('font-weight: bold; color: #f4f4f5;')
-        table_grid.addWidget(self.tbl_plate, 1, 1)
-
-        table_grid.addWidget(QLabel('Giấy tờ & Thẻ:'), 2, 0)
-        self.tbl_doc = QLabel('0')
-        self.tbl_doc.setAlignment(Qt.AlignmentFlag.AlignRight)
-        self.tbl_doc.setStyleSheet('font-weight: bold; color: #f4f4f5;')
-        table_grid.addWidget(self.tbl_doc, 2, 1)
-
-        table_grid.addWidget(QLabel('Tổng số vùng che:'), 3, 0)
-        self.tbl_total = QLabel('0')
-        self.tbl_total.setAlignment(Qt.AlignmentFlag.AlignRight)
-        self.tbl_total.setStyleSheet('font-weight: bold; color: #22c55e;')
-        table_grid.addWidget(self.tbl_total, 3, 1)
-
+        grid = QGridLayout(table_frame)
+        grid.setContentsMargins(8, 6, 8, 6)
+        grid.setSpacing(6)
+        for row, (attr, title, color) in enumerate((
+            ('tbl_face', 'Khuôn mặt:', '#f4f4f5'),
+            ('tbl_plate', 'Biển số xe:', '#f4f4f5'),
+            ('tbl_doc', 'Giấy tờ & Thẻ:', '#f4f4f5'),
+            ('tbl_total', 'Tổng số vùng che:', '#22c55e'),
+        )):
+            grid.addWidget(QLabel(title), row, 0)
+            val = QLabel('0')
+            val.setAlignment(Qt.AlignmentFlag.AlignRight)
+            val.setStyleSheet(f'font-weight: bold; color: {color};')
+            grid.addWidget(val, row, 1)
+            setattr(self, attr, val)
         stats_layout.addWidget(table_frame)
-        right_layout.addWidget(grp_stats)
-        right_layout.addStretch()
+        layout.addWidget(grp_stats)
+        layout.addStretch()
+        return panel
 
-        # --- CÁC THÀNH PHẦN NỘI BỘ (ẨN ĐI ĐỂ TƯƠNG THÍCH HOÀN TOÀN VỚI BỘ TEST) ---
+    def _build_hidden_compat_controls(self):
+        """Khởi tạo các điều khiển ẩn để giữ tương thích hoàn toàn với bộ test."""
         self.document_mode = QComboBox()
         self.document_mode.addItems(['Fields only', 'Full document'])
         self.document_mode.setCurrentIndex(1)
@@ -286,14 +299,11 @@ class WebcamWindow(QMainWindow):
         self.inference_size.hide()
 
         self.rotate = QCheckBox('Quét xoay thẻ')
-        self.rotate.setChecked(False)
         self.rotate.hide()
-
         self.strict = QCheckBox('Bảo mật tuyệt đối')
-        self.strict.setChecked(False)
         self.strict.hide()
 
-        # Kiểm tra file checkpoint mô hình tài liệu
+    def _init_document_checkpoint(self):
         doc_checkpoint = self.models_dir / 'document_best.pt'
         if doc_checkpoint.is_file():
             self.document_checkpoint = doc_checkpoint
@@ -301,75 +311,32 @@ class WebcamWindow(QMainWindow):
                 self.strategy.model().item(i).setEnabled(True)
             self.strategy.setCurrentText('detector')
             self.checkpoint_button.setText(f'Model giấy tờ: {doc_checkpoint.name}')
-            if 'card' in self.checks:
-                self.checks['card'].setChecked(False)
-            if 'cccd' in self.checks:
-                self.checks['cccd'].setChecked(False)
+            self.checks['card'].setChecked(False)
+            self.checks['cccd'].setChecked(False)
 
-        top_split.addWidget(right_panel, 2)
-        main_layout.addLayout(top_split, 1)
+    def _build_bottom_deck(self, default_camera) -> QGroupBox:
+        deck = QGroupBox('Điều khiển Chức năng và Camera')
+        layout = QVBoxLayout(deck)
+        layout.setContentsMargins(10, 10, 10, 10)
+        layout.setSpacing(8)
 
-        # =========================================================================
-        # 2. KHU VỰC DƯỚI: ĐIỀU KHIỂN CHỨC NĂNG, PHẦN CỨNG & ĐỘ PHÂN GIẢI
-        # =========================================================================
-        bottom_deck = QGroupBox('⚙️ Điều khiển Chức năng & Camera')
-        bottom_layout = QVBoxLayout(bottom_deck)
-        bottom_layout.setContentsMargins(10, 10, 10, 10)
-        bottom_layout.setSpacing(8)
-
-        # Hàng 1: Nút bấm chức năng
         btn_bar = QHBoxLayout()
         btn_bar.setSpacing(8)
+        self.start_button = _make_button('Bắt đầu', 'start', True)
+        self.stop_button = _make_button('Dừng', 'stop', False)
+        self.snapshot_button = _make_button('Chụp ảnh', 'camera', False)
+        self.record_button = _make_button('Ghi video', 'record', False)
+        self.open_output_button = _make_button('Mở thư mục kết quả', 'folder', True)
+        self.btn_process_image = _make_button('Che ảnh', 'image', True)
+        self.btn_process_video = _make_button('Che video', 'video', True)
 
-        self.start_button = QPushButton('Bắt đầu')
-        self.start_button.setIcon(get_icon('start'))
-        self.start_button.setIconSize(QSize(18, 18))
-        btn_bar.addWidget(self.start_button)
+        for w in (self.start_button, self.stop_button, self.snapshot_button, self.record_button,
+                  _v_separator(), self.open_output_button, self.btn_process_image, self.btn_process_video):
+            btn_bar.addWidget(w)
+        layout.addLayout(btn_bar)
 
-        self.stop_button = QPushButton('Dừng')
-        self.stop_button.setIcon(get_icon('stop'))
-        self.stop_button.setIconSize(QSize(18, 18))
-        self.stop_button.setEnabled(False)
-        btn_bar.addWidget(self.stop_button)
-
-        self.snapshot_button = QPushButton('Chụp ảnh')
-        self.snapshot_button.setIcon(get_icon('camera'))
-        self.snapshot_button.setIconSize(QSize(18, 18))
-        self.snapshot_button.setEnabled(False)
-        btn_bar.addWidget(self.snapshot_button)
-
-        self.record_button = QPushButton('Ghi video')
-        self.record_button.setIcon(get_icon('record'))
-        self.record_button.setIconSize(QSize(18, 18))
-        self.record_button.setEnabled(False)
-        btn_bar.addWidget(self.record_button)
-
-        sep = QFrame()
-        sep.setFrameShape(QFrame.Shape.VLine)
-        sep.setStyleSheet('color: #3f3f46; max-height: 24px;')
-        btn_bar.addWidget(sep)
-
-        self.open_output_button = QPushButton('Mở thư mục kết quả')
-        self.open_output_button.setIcon(get_icon('folder'))
-        self.open_output_button.setIconSize(QSize(18, 18))
-        btn_bar.addWidget(self.open_output_button)
-
-        self.btn_process_image = QPushButton('Che ảnh')
-        self.btn_process_image.setIcon(get_icon('image'))
-        self.btn_process_image.setIconSize(QSize(18, 18))
-        btn_bar.addWidget(self.btn_process_image)
-
-        self.btn_process_video = QPushButton('Che video')
-        self.btn_process_video.setIcon(get_icon('video'))
-        self.btn_process_video.setIconSize(QSize(18, 18))
-        btn_bar.addWidget(self.btn_process_video)
-
-        bottom_layout.addLayout(btn_bar)
-
-        # Hàng 2: Thiết lập Camera, Cổng và Độ phân giải
         cam_bar = QHBoxLayout()
         cam_bar.setSpacing(10)
-
         cam_bar.addWidget(QLabel('Cổng Camera:'))
         self.camera = QSpinBox()
         self.camera.setRange(0, 20)
@@ -387,7 +354,7 @@ class WebcamWindow(QMainWindow):
 
         cam_bar.addWidget(QLabel('FPS:'))
         self.camera_fps = QSpinBox()
-        self.camera_fps.setRange(5, 60)
+        self.camera_fps.setRange(5, 120)
         self.camera_fps.setValue(30)
         cam_bar.addWidget(self.camera_fps)
 
@@ -395,52 +362,39 @@ class WebcamWindow(QMainWindow):
         self.device = QComboBox()
         self.device.addItems(['auto', 'cpu', '0'])
         cam_bar.addWidget(self.device)
+        cam_bar.addWidget(_v_separator())
 
-        # Virtual Camera (Meet / Zoom)
-        vsep = QFrame()
-        vsep.setFrameShape(QFrame.Shape.VLine)
-        vsep.setStyleSheet('color: #3f3f46; max-height: 24px;')
-        cam_bar.addWidget(vsep)
-
-        self.virtual_cam_check = QCheckBox('🎥 Virtual Camera (Meet/Zoom)')
+        self.virtual_cam_check = QCheckBox('Virtual Camera (Meet/Zoom)')
         self.virtual_cam_check.setToolTip('Phát luồng video đã che mờ vào webcam ảo để gọi Google Meet, Zoom, Teams')
         cam_bar.addWidget(self.virtual_cam_check)
-
-        vcam_init_text = '🔴 VCam: Tắt'
-        self.vcam_badge = QLabel(vcam_init_text)
+        self.vcam_badge = QLabel('VCam: Tắt')
         self.vcam_badge.setStyleSheet('color: #a1a1aa; font-size: 11px;')
         cam_bar.addWidget(self.vcam_badge)
+        cam_bar.addStretch()
+        layout.addLayout(cam_bar)
 
         self.manual_exposure = QCheckBox('Manual Exposure')
-        self.manual_exposure.setChecked(False)
         self.manual_exposure.hide()
-
         self.exposure = QSpinBox()
         self.exposure.setRange(1, 10000)
         self.exposure.setValue(160)
         self.exposure.hide()
 
-        cam_bar.addStretch()
-        bottom_layout.addLayout(cam_bar)
-
-        # Hàng 3: Trạng thái & Thống kê
         status_bar = QHBoxLayout()
         status_bar.setSpacing(10)
-
         self.status = QLabel('Đang chờ')
         self.status.setStyleSheet('color: #f4f4f5; font-weight: 600; min-width: 200px;')
-        status_bar.addWidget(self.status, 1)
-
         self.metrics = QLabel('FPS: — | Xử lý: — | Thiết bị: —')
-        self.metrics.setStyleSheet('background-color: #121214; border: 1px solid #27272a; border-radius: 4px; padding: 4px 8px; color: #a1a1aa; font-family: monospace; font-size: 11px;')
+        self.metrics.setStyleSheet(
+            'background-color: #121214; border: 1px solid #27272a; border-radius: 4px; '
+            'padding: 4px 8px; color: #a1a1aa; font-family: monospace; font-size: 11px;'
+        )
+        status_bar.addWidget(self.status, 1)
         status_bar.addWidget(self.metrics, 2)
+        layout.addLayout(status_bar)
+        return deck
 
-        bottom_layout.addLayout(status_bar)
-        main_layout.addWidget(bottom_deck)
-
-        # =========================================================================
-        # 3. KẾT NỐI SỰ KIỆN (SIGNALS & SLOTS)
-        # =========================================================================
+    def _connect_signals(self):
         self.start_button.clicked.connect(self.start_session)
         self.stop_button.clicked.connect(self.stop_session)
         self.snapshot_button.clicked.connect(self.take_snapshot)
@@ -450,115 +404,97 @@ class WebcamWindow(QMainWindow):
         self.open_output_button.clicked.connect(self.open_output_folder)
 
         self.resolution.currentIndexChanged.connect(self.on_resolution_changed)
-        self.doc_frame_combo.currentIndexChanged.connect(self.on_frame_mode_changed)
         self.mode.currentTextChanged.connect(self.on_mode_changed)
 
-        # Cập nhật thông số trực tiếp (live settings)
-        self.pixel_size.valueChanged.connect(self.apply_live_settings)
-        self.document_confidence.valueChanged.connect(self.apply_live_settings)
-        self.check_face.stateChanged.connect(self.apply_live_settings)
-        self.check_plate.stateChanged.connect(self.apply_live_settings)
-        self.check_doc.stateChanged.connect(self.apply_live_settings)
+        for sig in (self.pixel_size.valueChanged, self.document_confidence.valueChanged,
+                    self.check_face.stateChanged, self.check_plate.stateChanged, self.check_doc.stateChanged):
+            sig.connect(self.apply_live_settings)
         self.virtual_cam_check.toggled.connect(self.on_virtual_cam_toggled)
 
-        self.timer = QTimer(self)
-        self.timer.timeout.connect(self.refresh)
-        self.timer.start(16)
+    def _set_preview_frame(self, frame: np.ndarray):
+        pixmap = QPixmap.fromImage(bgr_to_qimage(frame))
+        self.preview.setPixmap(
+            pixmap.scaled(self.preview.size(), Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.FastTransformation)
+        )
+
+    def _build_detector_configs(self, conf: float, imgsz: int) -> tuple[list[DetectorConfig], DetectorConfig | None, bool]:
+        has_doc = (
+            self.checks.get('document', QCheckBox()).isChecked()
+            and self.document_checkpoint is not None
+            and self.document_checkpoint.is_file()
+        )
+        selected = [
+            s for s, c in self.checks.items()
+            if s in MODEL_FILES and c.isChecked() and not (has_doc and s in ('card', 'cccd'))
+        ]
+        detectors = [
+            DetectorConfig(
+                s, self.models_dir / MODEL_FILES[s],
+                0.65 if s == 'face' else conf if s in ('card', 'cccd') else 0.25,
+                imgsz if s in ('card', 'cccd') else 640,
+            )
+            for s in selected
+        ]
+        doc_cfg = (
+            DetectorConfig('document', self.document_checkpoint, confidence=conf, imgsz=imgsz)
+            if has_doc else None
+        )
+        return detectors, doc_cfg, has_doc
 
     def on_virtual_cam_toggled(self, checked: bool):
-        """Xử lý bật hoặc tắt thiết bị webcam ảo."""
         if checked and not self.vcam_support.get('available', False):
             self.status.setText('Chưa có webcam ảo (v4l2loopback). Chạy lệnh: sudo modprobe v4l2loopback')
             self.virtual_cam_check.setChecked(False)
             return
-
         self.vcam_broadcaster.enabled = checked
         if checked:
             dev = self.vcam_broadcaster.device_name
-            self.vcam_badge.setText(f'🟢 VCam: {dev}')
+            self.vcam_badge.setText(f'VCam: {dev}')
             self.vcam_badge.setStyleSheet('color: #22c55e; font-size: 11px; font-weight: bold;')
-            self.status.setText(f'🎥 Đã bật Virtual Camera ({dev}) — Sẵn sàng cho Meet/Zoom!')
+            self.status.setText(f'Đã bật Virtual Camera ({dev}) — Sẵn sàng cho Meet/Zoom!')
         else:
-            self.vcam_badge.setText('🔴 VCam: Tắt')
+            self.vcam_badge.setText('VCam: Tắt')
             self.vcam_badge.setStyleSheet('color: #a1a1aa; font-size: 11px;')
-            self.status.setText('🎥 Đã tắt Virtual Camera.')
-
-    def on_frame_mode_changed(self, idx):
-        """Thay đổi phạm vi che phôi thẻ: idx 0 = Toàn bộ khung thẻ, idx 1 = Chỉ vùng chữ."""
-        self.document_mode.setCurrentIndex(1 if idx == 0 else 0)
-        self.apply_live_settings()
+            self.status.setText('Đã tắt Virtual Camera.')
 
     def on_mode_changed(self, mode_text):
-        """Chuyển đổi kiểu che mờ; chỉ hiện thanh chỉnh hạt khi chọn pixelate."""
-        is_pixel = (mode_text == 'pixelate')
+        is_pixel = mode_text == 'pixelate'
         self.row_pixel_widget.setVisible(is_pixel)
-        self.lbl_pixel_help.setVisible(is_pixel)
         self.apply_live_settings()
 
     def on_resolution_changed(self):
-        """Khởi động lại luồng camera với độ phân giải mới khi người dùng lựa chọn."""
         if self.worker is not None and not self.worker.isInterruptionRequested():
             self.status.setText(f'Đang đổi độ phân giải sang {self.resolution.currentText()}...')
             self.stop_session()
             QTimer.singleShot(250, self.start_session)
 
     def apply_live_settings(self):
-        """Cập nhật tức thời thông số che mờ trực tiếp mà không cần khởi động lại camera."""
-        if self.worker is None or not hasattr(self.worker, 'config') or self.worker.config is None:
+        if self.worker is None or not getattr(self.worker, 'config', None):
             return
         cfg = self.worker.config
         cfg.mode = self.mode.currentText()
         cfg.pixel_size = self.pixel_size.value()
-        cfg.whole_documents = (self.document_mode.currentIndex() == 1)
-        conf = self.document_confidence.value()
-        imgsz = int(self.inference_size.currentText())
-
-        has_doc = (
-            self.checks.get('document', QCheckBox()).isChecked()
-            and self.document_checkpoint is not None
-            and self.document_checkpoint.is_file()
+        cfg.whole_documents = self.document_mode.currentIndex() == 1
+        detectors, doc_cfg, has_doc = self._build_detector_configs(
+            self.document_confidence.value(), int(self.inference_size.currentText())
         )
-
-        selected = []
-        for s, c in self.checks.items():
-            if s in MODEL_FILES and c.isChecked():
-                if has_doc and s in ('card', 'cccd'):
-                    continue
-                selected.append(s)
-
-        cfg.detectors = [
-            DetectorConfig(
-                s, self.models_dir / MODEL_FILES[s],
-                0.65 if s == 'face' else conf if s in ('card', 'cccd') else 0.25,
-                imgsz if s in ('card', 'cccd') else 640
-            ) for s in selected
-        ]
-        if has_doc:
-            cfg.document_detector_config = DetectorConfig('document', self.document_checkpoint,
-                                                          confidence=conf, imgsz=imgsz)
-            cfg.document_detection_strategy = 'detector'
-        else:
-            cfg.document_detector_config = None
-            cfg.document_detection_strategy = self.strategy.currentText()
+        cfg.detectors = detectors
+        cfg.document_detector_config = doc_cfg
+        cfg.document_detection_strategy = 'detector' if has_doc else self.strategy.currentText()
 
     def editable(self, enabled):
-        """Khóa các điều khiển phần cứng cần khởi động lại. Các thông số che mờ luôn mở để chỉnh live."""
-        for widget in [self.device, self.camera, self.camera_fps, self.manual_exposure,
-                       self.exposure, self.start_button, self.checkpoint_button,
-                       self.btn_process_image, self.btn_process_video]:
-            widget.setEnabled(enabled)
-
-        for widget in [*self.checks.values(), self.mode, self.pixel_size, self.pixel_size_slider,
-                       self.document_confidence, self.resolution, self.doc_frame_combo, self.show_boxes_check,
-                       self.virtual_cam_check]:
-            widget.setEnabled(True)
-
-        self.stop_button.setEnabled(not enabled)
-        self.snapshot_button.setEnabled(not enabled)
-        self.record_button.setEnabled(not enabled)
+        for w in (self.device, self.camera, self.camera_fps, self.manual_exposure,
+                  self.exposure, self.start_button, self.checkpoint_button,
+                  self.btn_process_image, self.btn_process_video):
+            w.setEnabled(enabled)
+        for w in (*self.checks.values(), self.mode, self.pixel_size, self.pixel_size_slider,
+                  self.document_confidence, self.resolution,
+                  self.show_boxes_check, self.virtual_cam_check):
+            w.setEnabled(True)
+        for btn in (self.stop_button, self.snapshot_button, self.record_button):
+            btn.setEnabled(not enabled)
 
     def select_document_checkpoint(self):
-        """Mở hộp thoại chọn mô hình phát hiện tài liệu (.pt)."""
         path, _ = QFileDialog.getOpenFileName(self, 'Chọn mô hình giấy tờ', str(self.models_dir), 'YOLO (*.pt)')
         if path:
             self.document_checkpoint = Path(path)
@@ -569,88 +505,41 @@ class WebcamWindow(QMainWindow):
             self.apply_live_settings()
 
     def open_output_folder(self):
-        """Mở thư mục outputs trong trình duyệt tệp hệ thống."""
         outputs_dir = self.models_dir.parent / 'outputs'
         outputs_dir.mkdir(parents=True, exist_ok=True)
         QDesktopServices.openUrl(QUrl.fromLocalFile(str(outputs_dir.resolve())))
-        self.status.setText(f'📁 Đã mở thư mục kết quả ({outputs_dir.name}/)')
+        self.status.setText(f'Đã mở thư mục kết quả ({outputs_dir.name}/)')
 
     def take_snapshot(self):
-        """Chụp ảnh khung hình hiện tại và lưu vào thư mục outputs/snapshots/."""
         if self.last_frame is None:
             self.status.setText('Chưa có khung hình để chụp ảnh.')
             return
-        snapshots_dir = self.models_dir.parent / 'outputs' / 'snapshots'
-        snapshots_dir.mkdir(parents=True, exist_ok=True)
-        ts = datetime.now().strftime('%Y%m%d_%H%M%S')
-        snap_path = snapshots_dir / f'snapshot_{ts}.png'
-        cv2.imwrite(str(snap_path), self.last_frame)
-        self.status.setText(f'📸 Đã chụp và lưu ảnh: {snap_path.name}')
-        print(f'[SNAPSHOT] Đã lưu ảnh: {snap_path}')
+        snap_path = save_snapshot(self.last_frame, self.models_dir.parent / 'outputs')
+        self.status.setText(f'Đã chụp và lưu ảnh: {snap_path.name}')
 
     def toggle_recording(self):
-        """Bắt đầu hoặc kết thúc việc ghi video mp4 trực tiếp từ webcam."""
-        if not self.is_recording:
+        if not self.recorder.is_recording:
             if self.last_frame is None:
                 self.status.setText('Chưa có khung hình để ghi video.')
                 return
-            recordings_dir = self.models_dir.parent / 'outputs' / 'recordings'
-            recordings_dir.mkdir(parents=True, exist_ok=True)
-            ts = datetime.now().strftime('%Y%m%d_%H%M%S')
-            self.record_path = recordings_dir / f'record_{ts}.mp4'
-            fourcc = cv2.VideoWriter_fourcc(*'mp4v')
-            h, w = self.last_frame.shape[:2]
-            rec_fps = max(15.0, self.gui_fps) if self.gui_fps > 5.0 else 30.0
-            self.video_writer = cv2.VideoWriter(str(self.record_path), fourcc, rec_fps, (w, h))
-            self.is_recording = True
-            self.record_start_time = perf_counter()
-            self.record_frames = 0
+            self.recorder.start(self.models_dir.parent / 'outputs', self.last_frame.shape, self.gui_fps)
             self.record_button.setIcon(get_icon('stop'))
             self.record_button.setText('Dừng ghi (00:00)')
-            self.status.setText('🔴 Đang ghi video...')
-            print(f'[RECORD] Bắt đầu ghi video: {self.record_path} ({rec_fps:.1f} FPS)')
+            self.status.setText('Đang ghi video...')
         else:
-            self.is_recording = False
-            if self.video_writer is not None:
-                self.video_writer.release()
-                self.video_writer = None
-            dur = perf_counter() - self.record_start_time
+            path, frames, dur = self.recorder.stop()
             self.record_button.setIcon(get_icon('record'))
             self.record_button.setText('Ghi video')
-            self.status.setText(f'Đã lưu video: {self.record_path.name} ({self.record_frames}f, {dur:.1f}s)')
-            print(f'[RECORD] Đã kết thúc và lưu video: {self.record_path} ({self.record_frames}f, {dur:.1f}s)')
+            if path is not None:
+                self.status.setText(f'Đã lưu video: {path.name} ({frames}f, {dur:.1f}s)')
 
     def create_pipeline_config(self):
-        """Khởi tạo đối tượng cấu hình PipelineConfig từ trạng thái các điều khiển trên giao diện."""
-        has_doc = (
-            self.checks.get('document', QCheckBox()).isChecked()
-            and self.document_checkpoint is not None
-            and self.document_checkpoint.is_file()
+        detectors, doc_cfg, has_doc = self._build_detector_configs(
+            self.document_confidence.value(), int(self.inference_size.currentText())
         )
-        selected = []
-        for s, c in self.checks.items():
-            if s in MODEL_FILES and c.isChecked():
-                if has_doc and s in ('card', 'cccd'):
-                    continue
-                selected.append(s)
-
-        if not selected and not has_doc:
+        if not detectors and not has_doc:
             self.status.setText('Cần bật ít nhất một detector.')
             raise ValueError('Cần bật ít nhất một detector.')
-
-        detectors = [
-            DetectorConfig(
-                s, self.models_dir / MODEL_FILES[s],
-                0.65 if s == 'face' else self.document_confidence.value() if s in ('card', 'cccd') else 0.25,
-                int(self.inference_size.currentText()) if s in ('card', 'cccd') else 640
-            ) for s in selected
-        ]
-        doc_cfg = None
-        if has_doc:
-            doc_cfg = DetectorConfig('document', self.document_checkpoint,
-                                     confidence=self.document_confidence.value(),
-                                     imgsz=int(self.inference_size.currentText()))
-
         return PipelineConfig(
             detectors=detectors,
             device=self.device.currentText(),
@@ -660,15 +549,13 @@ class WebcamWindow(QMainWindow):
             document_detection_strategy='detector' if has_doc else self.strategy.currentText(),
             strict_privacy_mode=self.strict.isChecked(),
             document_detector_config=doc_cfg,
-            pixel_size=self.pixel_size.value()
+            pixel_size=self.pixel_size.value(),
         )
 
     def start_session(self):
-        """Khởi chạy phiên bắt luồng webcam thời gian thực trên tiến trình nền."""
         if self.worker is not None or self.video_file_worker is not None:
             return
-        selected = [s for s, c in self.checks.items() if c.isChecked()]
-        if not selected:
+        if not any(c.isChecked() for c in self.checks.values()):
             self.status.setText('Cần bật ít nhất một detector.')
             return
         try:
@@ -685,26 +572,23 @@ class WebcamWindow(QMainWindow):
         self.buffer.clear('Đang khởi động')
         self.editable(False)
 
-        res_parts = self.resolution.currentText().split('x')
+        w, h = map(int, self.resolution.currentText().split('x'))
         self.vcam_broadcaster.enabled = self.virtual_cam_check.isChecked()
         self.worker = WebcamWorker(
             config, self.camera.value(), self.buffer, self,
-            CameraOptions(
-                self.camera_fps.value(), self.manual_exposure.isChecked(), self.exposure.value(),
-                width=int(res_parts[0]), height=int(res_parts[1])
-            ),
-            vcam_broadcaster=self.vcam_broadcaster
+            CameraOptions(self.camera_fps.value(), self.manual_exposure.isChecked(), self.exposure.value(), width=w, height=h),
+            vcam_broadcaster=self.vcam_broadcaster,
+            pipeline_factory=self._get_or_create_pipeline,
         )
         self.worker.finished.connect(self.session_finished)
         self.worker.start()
 
     def stop_session(self):
-        """Dừng phiên làm việc hiện tại của camera hoặc xử lý video file."""
         if self.video_file_worker is not None and self.video_file_worker.isRunning():
             self.video_file_worker.requestInterruption()
             self.status.setText('Đang dừng xử lý file video...')
             return
-        if self.is_recording:
+        if self.recorder.is_recording:
             self.toggle_recording()
         if self.vcam_broadcaster is not None:
             self.vcam_broadcaster.stop()
@@ -712,12 +596,10 @@ class WebcamWindow(QMainWindow):
             self.worker.requestInterruption()
         self.preview.clear()
         self.buffer.clear('Đang dừng')
-        self.stop_button.setEnabled(False)
-        self.snapshot_button.setEnabled(False)
-        self.record_button.setEnabled(False)
+        for btn in (self.stop_button, self.snapshot_button, self.record_button):
+            btn.setEnabled(False)
 
     def session_finished(self):
-        """Xử lý dọn dẹp tài nguyên sau khi worker kết thúc an toàn."""
         self.refresh()
         self.preview.clear()
         self.worker.deleteLater()
@@ -727,102 +609,75 @@ class WebcamWindow(QMainWindow):
             self.close()
 
     def process_image_file(self):
-        """Mở hộp thoại chọn file ảnh tĩnh để chạy pipeline che mờ và lưu kết quả."""
         if self.worker is not None or self.video_file_worker is not None:
             self.status.setText('Vui lòng dừng camera trước khi xử lý file ảnh.')
             return
-        selected = [s for s, c in self.checks.items() if c.isChecked()]
-        if not selected:
+        if not any(c.isChecked() for c in self.checks.values()):
             self.status.setText('Cần bật ít nhất một detector.')
             return
-
         file_path, _ = QFileDialog.getOpenFileName(
-            self, 'Chọn hình ảnh cần che', str(Path.home()),
-            'Hình ảnh (*.png *.jpg *.jpeg *.webp *.bmp)'
+            self, 'Chọn hình ảnh cần che', str(Path.home()), 'Hình ảnh (*.png *.jpg *.jpeg *.webp *.bmp)'
         )
         if not file_path:
             return
-
         img = cv2.imread(file_path)
         if img is None:
             self.status.setText(f'Không thể đọc file ảnh: {Path(file_path).name}')
             return
 
         try:
-            config = self.create_pipeline_config()
             from privacy_vision.pipeline import PrivacyPipeline
-            pipeline = PrivacyPipeline(config)
             t0 = perf_counter()
-            result = pipeline.process(img)
+            result = PrivacyPipeline(self.create_pipeline_config()).process(img)
             elapsed_ms = (perf_counter() - t0) * 1000.0
 
             out_dir = self.models_dir.parent / 'outputs' / 'images'
             out_dir.mkdir(parents=True, exist_ok=True)
-            ts = datetime.now().strftime('%Y%m%d_%H%M%S')
-            in_name = Path(file_path).stem
-            out_path = out_dir / f'{in_name}_redacted_{ts}.png'
+            out_path = out_dir / f'{Path(file_path).stem}_redacted_{datetime.now():%Y%m%d_%H%M%S}.png'
             cv2.imwrite(str(out_path), result.image)
 
             self.last_frame = result.image.copy()
-
-            bgr = np.ascontiguousarray(result.image)
-            h, w = bgr.shape[:2]
-            image = QImage(bgr.data, w, h, bgr.strides[0], QImage.Format.Format_BGR888).copy()
-            pixmap = QPixmap.fromImage(image)
-            self.preview.setPixmap(
-                pixmap.scaled(self.preview.size(), Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.FastTransformation)
-            )
+            self._set_preview_frame(self.last_frame)
 
             counts = {}
             for d in result.detections:
-                label = 'Mặt' if d.source == 'face' else 'Biển số' if d.source == 'plate' else 'Giấy tờ'
-                counts[label] = counts.get(label, 0) + 1
-            counts_str = ' | '.join(f'{k}: {v}' for k, v in counts.items()) if counts else 'Không có đối tượng cần che'
-
+                lbl = 'Mặt' if d.source == 'face' else 'Biển số' if d.source == 'plate' else 'Giấy tờ'
+                counts[lbl] = counts.get(lbl, 0) + 1
+            counts_str = ' | '.join(f'{k}: {v}' for k, v in counts.items()) or 'Không có đối tượng cần che'
+            h, w = result.image.shape[:2]
             self.status.setText(f'Đã che và lưu ảnh: {out_path.name}')
             self.metrics.setText(
                 f'File ảnh: {Path(file_path).name} ({w}x{h}) | Thời gian AI: {elapsed_ms:.1f} ms\n'
                 f'Phát hiện: {counts_str}\nĐã lưu: {out_path}'
             )
-            print(f'[IMAGE] Đã xử lý ảnh: {out_path}')
         except Exception as e:
             self.status.setText(f'Lỗi khi xử lý ảnh: {e}')
 
     def process_video_file(self):
-        """Mở hộp thoại chọn video cần che mờ ngoại tuyến theo lô."""
         if self.worker is not None or self.video_file_worker is not None:
             self.status.setText('Vui lòng dừng camera/tiến trình hiện tại trước.')
             return
-        selected = [s for s, c in self.checks.items() if c.isChecked()]
-        if not selected:
+        if not any(c.isChecked() for c in self.checks.values()):
             self.status.setText('Cần bật ít nhất một detector.')
             return
-
         file_path, _ = QFileDialog.getOpenFileName(
-            self, 'Chọn video cần che', str(Path.home()),
-            'Video (*.mp4 *.avi *.mov *.mkv *.webm)'
+            self, 'Chọn video cần che', str(Path.home()), 'Video (*.mp4 *.avi *.mov *.mkv *.webm)'
         )
         if not file_path:
             return
-
         try:
-            config = self.create_pipeline_config()
             from privacy_vision.pipeline import PrivacyPipeline
             from privacy_vision.processing.tracking import RegionTracker
-            pipeline = PrivacyPipeline(config)
-            tracker = RegionTracker()
-
             out_dir = self.models_dir.parent / 'outputs' / 'videos'
             out_dir.mkdir(parents=True, exist_ok=True)
-            ts = datetime.now().strftime('%Y%m%d_%H%M%S')
-            in_name = Path(file_path).stem
-            out_path = out_dir / f'{in_name}_redacted_{ts}.mp4'
+            out_path = out_dir / f'{Path(file_path).stem}_redacted_{datetime.now():%Y%m%d_%H%M%S}.mp4'
 
             self.editable(False)
             self.stop_button.setEnabled(True)
             self.status.setText(f'Đang che video: {Path(file_path).name}...')
-
-            self.video_file_worker = VideoFileWorker(file_path, out_path, pipeline, tracker, self)
+            self.video_file_worker = VideoFileWorker(
+                file_path, out_path, PrivacyPipeline(self.create_pipeline_config()), RegionTracker(), self
+            )
             self.video_file_worker.progress.connect(self._on_video_file_progress)
             self.video_file_worker.finished_signal.connect(self._on_video_file_finished)
             self.video_file_worker.error_signal.connect(self._on_video_file_error)
@@ -836,25 +691,16 @@ class WebcamWindow(QMainWindow):
         self.status.setText(f'Đang che video: {current}/{total} frames ({pct:.1f}%) | {fps:.1f} FPS')
         if frame is not None:
             self.last_frame = frame.copy()
-            bgr = np.ascontiguousarray(frame)
-            h, w = bgr.shape[:2]
-            image = QImage(bgr.data, w, h, bgr.strides[0], QImage.Format.Format_BGR888).copy()
-            pixmap = QPixmap.fromImage(image)
-            self.preview.setPixmap(
-                pixmap.scaled(self.preview.size(), Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.FastTransformation)
-            )
+            self._set_preview_frame(self.last_frame)
 
     def _on_video_file_finished(self, report):
         self.video_file_worker = None
         self.editable(True)
-        out_name = Path(report["output_path"]).name
-        total_time = report["total_time_seconds"]
-        fps = report["processing_fps"]
-        frames = report["frames_processed"]
+        out_name = Path(report['output_path']).name
         self.status.setText(f'Hoàn thành che video! Đã lưu: {out_name}')
         self.metrics.setText(
-            f'Xử lý: {frames} frames ({total_time:.1f}s) | Tốc độ: {fps:.1f} FPS\n'
-            f'Đã lưu: {report["output_path"]}'
+            f'Xử lý: {report["frames_processed"]} frames ({report["total_time_seconds"]:.1f}s) | '
+            f'Tốc độ: {report["processing_fps"]:.1f} FPS\nĐã lưu: {report["output_path"]}'
         )
 
     def _on_video_file_error(self, err_msg):
@@ -863,7 +709,6 @@ class WebcamWindow(QMainWindow):
         self.status.setText(f'Lỗi khi che video: {err_msg}')
 
     def refresh(self):
-        """Hàm chu kỳ (16ms) lấy khung hình mới nhất từ PreviewBuffer để vẽ lên giao diện."""
         item, status = self.buffer.take()
         if status != 'Đang xử lý':
             self.status.setText(status)
@@ -889,63 +734,47 @@ class WebcamWindow(QMainWindow):
 
             bgr = np.ascontiguousarray(item.image)
             self.last_frame = bgr.copy()
-
-            if self.is_recording and self.video_writer is not None:
-                self.video_writer.write(bgr)
-                self.record_frames += 1
-                elapsed = int(perf_counter() - self.record_start_time)
-                m, s = divmod(elapsed, 60)
+            if self.recorder.write(bgr):
+                m, s = divmod(int(self.recorder.elapsed_seconds), 60)
                 self.record_button.setText(f'Dừng ghi ({m:02d}:{s:02d})')
 
-            # Nếu bật hiển thị khung và nhãn nhận diện (AI Boxes): Vẽ lên khung hình preview
             disp_bgr = bgr.copy()
-            if self.show_boxes_check.isChecked() and hasattr(item, 'detections') and item.detections:
+            if self.show_boxes_check.isChecked() and getattr(item, 'detections', None):
                 for d in item.detections:
                     if len(d.bbox) == 4:
                         x1, y1, x2, y2 = map(int, d.bbox)
                         color = (0, 255, 0) if d.source == 'face' else (0, 255, 255) if d.source == 'plate' else (255, 200, 0)
                         cv2.rectangle(disp_bgr, (x1, y1), (x2, y2), color, 2)
-                        lbl_name = 'Mặt' if d.source == 'face' else 'Biển số' if d.source == 'plate' else 'Giấy tờ'
-                        conf_text = f'{lbl_name} {d.confidence:.2f}' if d.confidence is not None else lbl_name
-                        cv2.putText(disp_bgr, conf_text, (x1, max(18, y1 - 6)),
-                                    cv2.FONT_HERSHEY_SIMPLEX, 0.5, color, 1, cv2.LINE_AA)
+                        lbl = 'Mặt' if d.source == 'face' else 'Biển số' if d.source == 'plate' else 'Giấy tờ'
+                        txt = f'{lbl} {d.confidence:.2f}' if d.confidence is not None else lbl
+                        cv2.putText(disp_bgr, txt, (x1, max(18, y1 - 6)), cv2.FONT_HERSHEY_SIMPLEX, 0.5, color, 1, cv2.LINE_AA)
+            self._set_preview_frame(disp_bgr)
 
-            h, w = disp_bgr.shape[:2]
-            image = QImage(disp_bgr.data, w, h, disp_bgr.strides[0], QImage.Format.Format_BGR888).copy()
-            pixmap = QPixmap.fromImage(image)
-            self.preview.setPixmap(
-                pixmap.scaled(self.preview.size(), Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.FastTransformation)
-            )
-
-            # Cập nhật bảng thống kê số lượng đối tượng
             faces = item.detection_counts.get('face', 0)
             plates = item.detection_counts.get('plate', 0)
-            docs = item.detection_counts.get('document', 0) + item.detection_counts.get('card', 0) + item.detection_counts.get('cccd', 0)
-            total = faces + plates + docs
-
+            docs = sum(item.detection_counts.get(k, 0) for k in ('document', 'card', 'cccd'))
             self.tbl_face.setText(str(faces))
             self.tbl_plate.setText(str(plates))
             self.tbl_doc.setText(str(docs))
-            self.tbl_total.setText(str(total))
+            self.tbl_total.setText(str(faces + plates + docs))
 
-            counts_list = []
-            if faces > 0: counts_list.append(f'Mặt: {faces}')
-            if plates > 0: counts_list.append(f'Biển số: {plates}')
-            if docs > 0: counts_list.append(f'Giấy tờ: {docs}')
-            counts_display = ' | '.join(counts_list) if counts_list else 'Không có đối tượng cần che'
+            parts = [f'{n}: {v}' for n, v in (('Mặt', faces), ('Biển số', plates), ('Giấy tờ', docs)) if v > 0]
+            counts_display = ' | '.join(parts) if parts else 'Không có đối tượng cần che'
 
-            # Cập nhật trạng thái Virtual Camera
             if getattr(item, 'vcam_active', False):
                 dev_str = getattr(item, 'vcam_device', '') or self.vcam_broadcaster.device_name
-                self.vcam_badge.setText(f'🟢 VCam: {dev_str} (Live)')
+                self.vcam_badge.setText(f'VCam: {dev_str} (Live)')
                 self.vcam_badge.setStyleSheet('color: #22c55e; font-size: 11px; font-weight: bold;')
             elif not self.virtual_cam_check.isChecked():
-                self.vcam_badge.setText('🔴 VCam: Tắt')
+                self.vcam_badge.setText('VCam: Tắt')
                 self.vcam_badge.setStyleSheet('color: #a1a1aa; font-size: 11px;')
 
-            vcam_stat = f' | 🎥 VCam: Live ({getattr(item, "vcam_device", "") or self.vcam_broadcaster.device_name})' if (getattr(item, 'vcam_active', False) or self.vcam_broadcaster.is_active) else ''
+            vcam_active = getattr(item, 'vcam_active', False) or self.vcam_broadcaster.is_active
+            vcam_stat = f' | VCam: Live ({getattr(item, "vcam_device", "") or self.vcam_broadcaster.device_name})' if vcam_active else ''
+            ai_max_fps = (1000.0 / item.processing_ms) if item.processing_ms > 0 else 0.0
             self.metrics.setText(
-                f'Camera: {item.capture_fps:.1f} FPS | AI: {item.fps:.1f} FPS | Hiển thị: {self.gui_fps:.1f} FPS | Độ trễ: {item.processing_ms:.0f} ms{vcam_stat}\n'
+                f'Camera: {item.capture_fps:.1f} FPS | Xử lý: {item.fps:.1f} FPS (AI Max: {ai_max_fps:.0f} FPS) | '
+                f'Hiển thị: {self.gui_fps:.1f} FPS | Độ trễ: {item.processing_ms:.0f} ms{vcam_stat}\n'
                 f'Đang che: {counts_display}'
             )
 
@@ -954,10 +783,10 @@ class WebcamWindow(QMainWindow):
             self.status.setText('Đang chờ kết quả mới — preview đã hết hạn')
 
     def closeEvent(self, event):
-        """Xử lý sự kiện đóng cửa sổ an toàn, giải phóng camera và các luồng phụ trợ."""
+        self._prewarm_stop.set()
         if self.timer.isActive():
             self.timer.stop()
-        if self.is_recording:
+        if self.recorder.is_recording:
             self.toggle_recording()
         if self.vcam_broadcaster is not None:
             self.vcam_broadcaster.stop()

@@ -1,5 +1,7 @@
 """Cấu hình camera qua giao thức V4L2 (Video4Linux2) trên Linux."""
 from dataclasses import dataclass
+import shutil
+import subprocess
 import cv2
 from pathlib import Path
 
@@ -45,6 +47,22 @@ class ConfiguredCamera:
         return restored
 
 
+def _disable_dynamic_framerate(index) -> None:
+    """Giữ Auto Exposure nhưng tắt tự giảm FPS trên V4L2 để ổn định 30 FPS trong phòng."""
+    if not isinstance(index, int) or not Path(f'/dev/video{index}').exists():
+        return
+    v4l2_ctl = shutil.which('v4l2-ctl')
+    if not v4l2_ctl:
+        return
+    try:
+        subprocess.run(
+            [v4l2_ctl, '-d', f'/dev/video{index}', '-c', 'exposure_dynamic_framerate=0'],
+            check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=1.0,
+        )
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+
 def open_camera(index, options: CameraOptions):
     """Mở và cấu hình phần cứng camera theo các tùy chọn đã định nghĩa."""
     cap = cv2.VideoCapture(index, cv2.CAP_V4L2)
@@ -71,6 +89,8 @@ def open_camera(index, options: CameraOptions):
                 f'exposure yêu cầu {options.exposure}, đọc lại {cap.get(cv2.CAP_PROP_EXPOSURE):g}'
                 if exposure else 'camera từ chối exposure thủ công'
             )
+        else:
+            _disable_dynamic_framerate(index)
         reported_fps = cap.get(cv2.CAP_PROP_FPS)
         info = f'FPS yêu cầu {options.fps}, driver {reported_fps:g}'
         actual_code = int(cap.get(cv2.CAP_PROP_FOURCC))
