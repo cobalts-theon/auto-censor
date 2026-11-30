@@ -76,7 +76,7 @@ class PipelineConfig:
                 raise ValueError("Chiến lược phát hiện tài liệu yêu cầu checkpoint cục bộ hợp lệ")
         if not self.document_rotations or len(set(self.document_rotations)) != len(self.document_rotations) or any(a not in (0, 90, 180, 270) for a in self.document_rotations):
             raise ValueError("document_rotations phải chứa các góc không trùng lặp từ {0, 90, 180, 270}")
-        if self.mode not in ("black", "blur", "pixelate"):
+        if self.mode not in ("black", "blur", "pixelate", "none"):
             raise ValueError("Chế độ che mờ không hợp lệ")
         if not math.isfinite(self.margin) or self.margin < 0:
             raise ValueError("margin phải là số thực hữu hạn không âm")

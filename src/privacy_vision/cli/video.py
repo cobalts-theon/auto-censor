@@ -15,7 +15,7 @@ def parser():
     p = argparse.ArgumentParser(description="PrivacyVision: Xử lý che thông tin nhạy cảm trong file video (Offline/Batch)")
     p.add_argument('--input', required=True, type=Path, help='File video đầu vào (.mp4, .avi, .mov, .mkv)')
     p.add_argument('--output', required=True, type=Path, help='File video đầu ra đã che')
-    p.add_argument('--mode', choices=['pixelate', 'black', 'blur'], default='pixelate', help='Chế độ che (mặc định: pixelate)')
+    p.add_argument('--mode', choices=['pixelate', 'black', 'blur', 'none'], default='pixelate', help='Chế độ che (mặc định: pixelate)')
     p.add_argument('--device', default='auto', help='auto, cpu hoặc CUDA index (0)')
     p.add_argument('--models-dir', type=Path, default=Path('models'))
     p.add_argument('--enable', default='face,plate,document', help='Các detector kích hoạt, cách nhau bởi dấu phẩy (face, plate, document, card, cccd)')

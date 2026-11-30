@@ -11,7 +11,7 @@ def parser(benchmark=False):
     p = argparse.ArgumentParser(description="PrivacyVision: xử lý ảnh cục bộ, không GUI")
     p.add_argument('--input', required=True, help='Ảnh BGR được đọc từ file cục bộ')
     p.add_argument('--output', required=not benchmark, help='Ảnh đã che; ưu tiên .png')
-    p.add_argument('--mode', choices=['black', 'blur', 'pixelate'], default='black')
+    p.add_argument('--mode', choices=['black', 'blur', 'pixelate', 'none'], default='black')
     p.add_argument('--enable', default='face,plate,card,cccd', help='Detector cách nhau bởi dấu phẩy; chuỗi rỗng để tắt hết')
     p.add_argument('--models-dir', type=Path, default=Path('models'))
     for s in ['plate', 'card', 'cccd']:

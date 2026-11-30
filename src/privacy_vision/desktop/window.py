@@ -18,7 +18,7 @@ from PySide6.QtGui import QPixmap, QDesktopServices
 from PySide6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
     QLabel, QPushButton, QCheckBox, QComboBox, QSpinBox, QDoubleSpinBox,
-    QFileDialog, QGroupBox, QFrame, QSlider, QGridLayout
+    QFileDialog, QGroupBox, QFrame, QSlider, QGridLayout, QProgressBar
 )
 
 from privacy_vision.config import PipelineConfig, DetectorConfig, MODEL_FILES
@@ -28,20 +28,20 @@ from .media import VideoRecorder, bgr_to_qimage, save_snapshot
 from privacy_vision.virtualcam import check_virtual_cam_support, VirtualCamBroadcaster
 
 # Tái xuất khẩu (re-export) từ các module con để đảm bảo tương thích ngược
-from .theme import get_icon, DARK_STYLESHEET
-from .workers import WebcamWorker, VideoFileWorker
+from .theme import get_icon, get_stylesheet, DARK_STYLESHEET, LIGHT_STYLESHEET
+from .workers import WebcamWorker, ImageFileWorker, VideoFileWorker
 
 
 def _v_separator() -> QFrame:
     sep = QFrame()
+    sep.setObjectName('vSeparator')
     sep.setFrameShape(QFrame.Shape.VLine)
-    sep.setStyleSheet('color: #3f3f46; max-height: 24px;')
     return sep
 
 
-def _make_button(text: str, icon_name: str, enabled: bool = True) -> QPushButton:
+def _make_button(text: str, icon_name: str, enabled: bool = True, theme: str = 'dark') -> QPushButton:
     btn = QPushButton(text)
-    btn.setIcon(get_icon(icon_name))
+    btn.setIcon(get_icon(icon_name, theme))
     btn.setIconSize(QSize(18, 18))
     btn.setEnabled(enabled)
     return btn
@@ -50,10 +50,12 @@ def _make_button(text: str, icon_name: str, enabled: bool = True) -> QPushButton
 class WebcamWindow(QMainWindow):
     """Cửa sổ chính của ứng dụng PrivacyVision Desktop."""
 
-    def __init__(self, models_dir, default_camera=None):
+    def __init__(self, models_dir, default_camera=None, theme: str = 'dark'):
         super().__init__()
         self.models_dir = Path(models_dir)
+        self.theme = 'light' if theme == 'light' else 'dark'
         self.worker = None
+        self.image_file_worker = None
         self.video_file_worker = None
         self.closing = False
         self.last_preview_at = 0.0
@@ -77,7 +79,6 @@ class WebcamWindow(QMainWindow):
 
         self.setWindowTitle('PrivacyVision — Hệ thống che mờ bảo vệ dữ liệu nhạy cảm')
         self.resize(1200, 800)
-        self.setStyleSheet(DARK_STYLESHEET)
 
         root = QWidget()
         self.setCentralWidget(root)
@@ -92,6 +93,7 @@ class WebcamWindow(QMainWindow):
         main_layout.addLayout(top_split, 1)
         main_layout.addWidget(self._build_bottom_deck(default_camera))
 
+        self.set_theme(self.theme)
         self._build_hidden_compat_controls()
         self._init_document_checkpoint()
         self._connect_signals()
@@ -153,12 +155,9 @@ class WebcamWindow(QMainWindow):
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(4)
         self.preview = QLabel('Chưa bật camera hoặc chưa tải tệp')
+        self.preview.setObjectName('previewLabel')
         self.preview.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.preview.setMinimumSize(540, 380)
-        self.preview.setStyleSheet(
-            'background-color: #09090b; color: #a1a1aa; border: 2px solid #27272a; '
-            'border-radius: 8px; font-size: 14px; font-weight: 500;'
-        )
         layout.addWidget(self.preview, 1)
         return box
 
@@ -211,8 +210,14 @@ class WebcamWindow(QMainWindow):
         row_mode = QHBoxLayout()
         row_mode.addWidget(QLabel('Kiểu che:'))
         self.mode = QComboBox()
-        self.mode.addItems(['pixelate', 'black', 'blur'])
-        self.mode.setToolTip('pixelate: hạt vuông | blur: làm mờ | black: che đen')
+        for label, value in (
+            ('pixelate', 'pixelate'),
+            ('black', 'black'),
+            ('blur', 'blur'),
+            ('Không che', 'none'),
+        ):
+            self.mode.addItem(label, value)
+        self.mode.setToolTip('pixelate: hạt vuông | black: che đen | blur: làm mờ | Không che: giữ nguyên ảnh gốc')
         row_mode.addWidget(self.mode)
         eff_layout.addLayout(row_mode)
 
@@ -250,20 +255,20 @@ class WebcamWindow(QMainWindow):
         grp_stats = QGroupBox('Bảng Thống kê Đối tượng Đang phát hiện')
         stats_layout = QVBoxLayout(grp_stats)
         table_frame = QFrame()
-        table_frame.setStyleSheet('background-color: #121214; border: 1px solid #27272a; border-radius: 6px;')
+        table_frame.setObjectName('statsFrame')
         grid = QGridLayout(table_frame)
         grid.setContentsMargins(8, 6, 8, 6)
         grid.setSpacing(6)
-        for row, (attr, title, color) in enumerate((
-            ('tbl_face', 'Khuôn mặt:', '#f4f4f5'),
-            ('tbl_plate', 'Biển số xe:', '#f4f4f5'),
-            ('tbl_doc', 'Giấy tờ & Thẻ:', '#f4f4f5'),
-            ('tbl_total', 'Tổng số vùng che:', '#22c55e'),
+        for row, (attr, title, obj_name) in enumerate((
+            ('tbl_face', 'Khuôn mặt:', 'statValue'),
+            ('tbl_plate', 'Biển số xe:', 'statValue'),
+            ('tbl_doc', 'Giấy tờ & Thẻ:', 'statValue'),
+            ('tbl_total', 'Tổng số vùng che:', 'statTotal'),
         )):
             grid.addWidget(QLabel(title), row, 0)
             val = QLabel('0')
+            val.setObjectName(obj_name)
             val.setAlignment(Qt.AlignmentFlag.AlignRight)
-            val.setStyleSheet(f'font-weight: bold; color: {color};')
             grid.addWidget(val, row, 1)
             setattr(self, attr, val)
         stats_layout.addWidget(table_frame)
@@ -368,7 +373,8 @@ class WebcamWindow(QMainWindow):
         self.virtual_cam_check.setToolTip('Phát luồng video đã che mờ vào webcam ảo để gọi Google Meet, Zoom, Teams')
         cam_bar.addWidget(self.virtual_cam_check)
         self.vcam_badge = QLabel('VCam: Tắt')
-        self.vcam_badge.setStyleSheet('color: #a1a1aa; font-size: 11px;')
+        self.vcam_badge.setObjectName('vcamBadge')
+        self.vcam_badge.setProperty('active', False)
         cam_bar.addWidget(self.vcam_badge)
         cam_bar.addStretch()
         layout.addLayout(cam_bar)
@@ -380,17 +386,28 @@ class WebcamWindow(QMainWindow):
         self.exposure.setValue(160)
         self.exposure.hide()
 
+        self.file_progress = QProgressBar()
+        self.file_progress.setObjectName('fileProgress')
+        self.file_progress.setRange(0, 100)
+        self.file_progress.setValue(0)
+        self.file_progress.setTextVisible(True)
+        self.file_progress.hide()
+        layout.addWidget(self.file_progress)
+
         status_bar = QHBoxLayout()
         status_bar.setSpacing(10)
         self.status = QLabel('Đang chờ')
-        self.status.setStyleSheet('color: #f4f4f5; font-weight: 600; min-width: 200px;')
+        self.status.setObjectName('statusLabel')
         self.metrics = QLabel('FPS: — | Xử lý: — | Thiết bị: —')
-        self.metrics.setStyleSheet(
-            'background-color: #121214; border: 1px solid #27272a; border-radius: 4px; '
-            'padding: 4px 8px; color: #a1a1aa; font-family: monospace; font-size: 11px;'
-        )
+        self.metrics.setObjectName('metricsLabel')
+        self.theme_button = QPushButton()
+        self.theme_button.setObjectName('themeButton')
+        self.theme_button.setFixedSize(28, 28)
+        self.theme_button.setIconSize(QSize(16, 16))
+        self.theme_button.setCursor(Qt.CursorShape.PointingHandCursor)
         status_bar.addWidget(self.status, 1)
         status_bar.addWidget(self.metrics, 2)
+        status_bar.addWidget(self.theme_button, 0, Qt.AlignmentFlag.AlignVCenter)
         layout.addLayout(status_bar)
         return deck
 
@@ -402,6 +419,7 @@ class WebcamWindow(QMainWindow):
         self.btn_process_image.clicked.connect(self.process_image_file)
         self.btn_process_video.clicked.connect(self.process_video_file)
         self.open_output_button.clicked.connect(self.open_output_folder)
+        self.theme_button.clicked.connect(self.toggle_theme)
 
         self.resolution.currentIndexChanged.connect(self.on_resolution_changed)
         self.mode.currentTextChanged.connect(self.on_mode_changed)
@@ -410,6 +428,41 @@ class WebcamWindow(QMainWindow):
                     self.check_face.stateChanged, self.check_plate.stateChanged, self.check_doc.stateChanged):
             sig.connect(self.apply_live_settings)
         self.virtual_cam_check.toggled.connect(self.on_virtual_cam_toggled)
+
+    def _refresh_icons(self):
+        """Cập nhật toàn bộ biểu tượng nút theo chủ đề Sáng/Tối hiện tại."""
+        for btn, icon_name in (
+            (self.start_button, 'start'),
+            (self.stop_button, 'stop'),
+            (self.snapshot_button, 'camera'),
+            (self.record_button, 'stop' if self.recorder.is_recording else 'record'),
+            (self.open_output_button, 'folder'),
+            (self.btn_process_image, 'image'),
+            (self.btn_process_video, 'video'),
+        ):
+            btn.setIcon(get_icon(icon_name, self.theme))
+        is_dark = self.theme == 'dark'
+        self.theme_button.setIcon(get_icon('sun' if is_dark else 'moon', self.theme))
+        self.theme_button.setToolTip(
+            'Chuyển sang giao diện Sáng (Light)' if is_dark else 'Chuyển sang giao diện Tối (Dark)'
+        )
+
+    def set_theme(self, theme: str):
+        """Áp dụng chủ đề giao diện ('dark' hoặc 'light') cho toàn bộ cửa sổ."""
+        self.theme = 'light' if theme == 'light' else 'dark'
+        self.setStyleSheet(get_stylesheet(self.theme))
+        self._refresh_icons()
+
+    def toggle_theme(self):
+        """Chuyển đổi nhanh giữa chế độ Tối (Dark) và Sáng (Light)."""
+        self.set_theme('light' if self.theme == 'dark' else 'dark')
+
+    def _set_vcam_badge_active(self, active: bool):
+        if self.vcam_badge.property('active') == active:
+            return
+        self.vcam_badge.setProperty('active', active)
+        self.vcam_badge.style().unpolish(self.vcam_badge)
+        self.vcam_badge.style().polish(self.vcam_badge)
 
     def _set_preview_frame(self, frame: np.ndarray):
         pixmap = QPixmap.fromImage(bgr_to_qimage(frame))
@@ -450,15 +503,18 @@ class WebcamWindow(QMainWindow):
         if checked:
             dev = self.vcam_broadcaster.device_name
             self.vcam_badge.setText(f'VCam: {dev}')
-            self.vcam_badge.setStyleSheet('color: #22c55e; font-size: 11px; font-weight: bold;')
+            self._set_vcam_badge_active(True)
             self.status.setText(f'Đã bật Virtual Camera ({dev}) — Sẵn sàng cho Meet/Zoom!')
         else:
             self.vcam_badge.setText('VCam: Tắt')
-            self.vcam_badge.setStyleSheet('color: #a1a1aa; font-size: 11px;')
+            self._set_vcam_badge_active(False)
             self.status.setText('Đã tắt Virtual Camera.')
 
-    def on_mode_changed(self, mode_text):
-        is_pixel = mode_text == 'pixelate'
+    def _selected_mode(self) -> str:
+        return self.mode.currentData() or self.mode.currentText()
+
+    def on_mode_changed(self, _mode_text=None):
+        is_pixel = self._selected_mode() == 'pixelate'
         self.row_pixel_widget.setVisible(is_pixel)
         self.apply_live_settings()
 
@@ -472,7 +528,7 @@ class WebcamWindow(QMainWindow):
         if self.worker is None or not getattr(self.worker, 'config', None):
             return
         cfg = self.worker.config
-        cfg.mode = self.mode.currentText()
+        cfg.mode = self._selected_mode()
         cfg.pixel_size = self.pixel_size.value()
         cfg.whole_documents = self.document_mode.currentIndex() == 1
         detectors, doc_cfg, has_doc = self._build_detector_configs(
@@ -523,12 +579,12 @@ class WebcamWindow(QMainWindow):
                 self.status.setText('Chưa có khung hình để ghi video.')
                 return
             self.recorder.start(self.models_dir.parent / 'outputs', self.last_frame.shape, self.gui_fps)
-            self.record_button.setIcon(get_icon('stop'))
+            self.record_button.setIcon(get_icon('stop', self.theme))
             self.record_button.setText('Dừng ghi (00:00)')
             self.status.setText('Đang ghi video...')
         else:
             path, frames, dur = self.recorder.stop()
-            self.record_button.setIcon(get_icon('record'))
+            self.record_button.setIcon(get_icon('record', self.theme))
             self.record_button.setText('Ghi video')
             if path is not None:
                 self.status.setText(f'Đã lưu video: {path.name} ({frames}f, {dur:.1f}s)')
@@ -543,7 +599,7 @@ class WebcamWindow(QMainWindow):
         return PipelineConfig(
             detectors=detectors,
             device=self.device.currentText(),
-            mode=self.mode.currentText(),
+            mode=self._selected_mode(),
             document_rotations=(0, 90) if self.rotate.isChecked() else (0,),
             whole_documents=self.whole_documents.isChecked(),
             document_detection_strategy='detector' if has_doc else self.strategy.currentText(),
@@ -552,8 +608,20 @@ class WebcamWindow(QMainWindow):
             pixel_size=self.pixel_size.value(),
         )
 
+    def _set_file_progress(self, percent: int, label: str = '', indeterminate: bool = False):
+        """Hiển thị và cập nhật thanh tiến trình % cho tác vụ xử lý ảnh/video."""
+        if indeterminate:
+            self.file_progress.setRange(0, 0)
+            self.file_progress.setFormat(label or 'Đang xử lý...')
+        else:
+            clamped = max(0, min(100, int(percent)))
+            self.file_progress.setRange(0, 100)
+            self.file_progress.setValue(clamped)
+            self.file_progress.setFormat(f'{label} — %p%' if label else '%p%')
+        self.file_progress.show()
+
     def start_session(self):
-        if self.worker is not None or self.video_file_worker is not None:
+        if self.worker is not None or self.image_file_worker is not None or self.video_file_worker is not None:
             return
         if not any(c.isChecked() for c in self.checks.values()):
             self.status.setText('Cần bật ít nhất một detector.')
@@ -565,6 +633,7 @@ class WebcamWindow(QMainWindow):
             self.status.setText('Cần bật ít nhất một detector.')
             return
 
+        self.file_progress.hide()
         self.last_preview_at = 0.0
         self.gui_frames, self.gui_tick, self.gui_fps = 0, perf_counter(), 0.0
         self.preview.clear()
@@ -609,8 +678,8 @@ class WebcamWindow(QMainWindow):
             self.close()
 
     def process_image_file(self):
-        if self.worker is not None or self.video_file_worker is not None:
-            self.status.setText('Vui lòng dừng camera trước khi xử lý file ảnh.')
+        if self.worker is not None or self.image_file_worker is not None or self.video_file_worker is not None:
+            self.status.setText('Vui lòng dừng camera/tiến trình hiện tại trước khi xử lý file ảnh.')
             return
         if not any(c.isChecked() for c in self.checks.values()):
             self.status.setText('Cần bật ít nhất một detector.')
@@ -620,41 +689,76 @@ class WebcamWindow(QMainWindow):
         )
         if not file_path:
             return
-        img = cv2.imread(file_path)
-        if img is None:
-            self.status.setText(f'Không thể đọc file ảnh: {Path(file_path).name}')
-            return
-
         try:
-            from privacy_vision.pipeline import PrivacyPipeline
-            t0 = perf_counter()
-            result = PrivacyPipeline(self.create_pipeline_config()).process(img)
-            elapsed_ms = (perf_counter() - t0) * 1000.0
-
+            config = self.create_pipeline_config()
             out_dir = self.models_dir.parent / 'outputs' / 'images'
             out_dir.mkdir(parents=True, exist_ok=True)
             out_path = out_dir / f'{Path(file_path).stem}_redacted_{datetime.now():%Y%m%d_%H%M%S}.png'
-            cv2.imwrite(str(out_path), result.image)
 
-            self.last_frame = result.image.copy()
-            self._set_preview_frame(self.last_frame)
-
-            counts = {}
-            for d in result.detections:
-                lbl = 'Mặt' if d.source == 'face' else 'Biển số' if d.source == 'plate' else 'Giấy tờ'
-                counts[lbl] = counts.get(lbl, 0) + 1
-            counts_str = ' | '.join(f'{k}: {v}' for k, v in counts.items()) or 'Không có đối tượng cần che'
-            h, w = result.image.shape[:2]
-            self.status.setText(f'Đã che và lưu ảnh: {out_path.name}')
-            self.metrics.setText(
-                f'File ảnh: {Path(file_path).name} ({w}x{h}) | Thời gian AI: {elapsed_ms:.1f} ms\n'
-                f'Phát hiện: {counts_str}\nĐã lưu: {out_path}'
+            self.editable(False)
+            for btn in (self.stop_button, self.snapshot_button, self.record_button):
+                btn.setEnabled(False)
+            self._set_file_progress(0, f'Đang chuẩn bị ảnh: {Path(file_path).name}')
+            self.status.setText(f'Đang xử lý ảnh: {Path(file_path).name}...')
+            self.image_file_worker = ImageFileWorker(
+                file_path, out_path, config, pipeline_factory=self._get_or_create_pipeline, parent=self
             )
+            self.image_file_worker.progress.connect(self._on_image_file_progress)
+            self.image_file_worker.finished_signal.connect(self._on_image_file_finished)
+            self.image_file_worker.error_signal.connect(self._on_image_file_error)
+            self.image_file_worker.start()
         except Exception as e:
+            self.editable(True)
+            self.file_progress.hide()
             self.status.setText(f'Lỗi khi xử lý ảnh: {e}')
 
+    def _on_image_file_progress(self, percent: int, message: str):
+        self._set_file_progress(percent, message)
+        self.status.setText(f'{message} ({percent}%)')
+
+    def _on_image_file_finished(self, report: dict):
+        if self.image_file_worker is not None:
+            self.image_file_worker.deleteLater()
+            self.image_file_worker = None
+        self.editable(True)
+
+        img = report['image']
+        detections = report.get('detections', [])
+        elapsed_ms = report.get('elapsed_ms', 0.0)
+        in_path = Path(report['input_path'])
+        out_path = Path(report['output_path'])
+
+        self.last_frame = img.copy()
+        self._set_preview_frame(self.last_frame)
+
+        faces = sum(1 for d in detections if d.source == 'face')
+        plates = sum(1 for d in detections if d.source == 'plate')
+        docs = sum(1 for d in detections if d.source not in ('face', 'plate'))
+        self.tbl_face.setText(str(faces))
+        self.tbl_plate.setText(str(plates))
+        self.tbl_doc.setText(str(docs))
+        self.tbl_total.setText(str(faces + plates + docs))
+
+        parts = [f'{n}: {v}' for n, v in (('Mặt', faces), ('Biển số', plates), ('Giấy tờ', docs)) if v > 0]
+        counts_str = ' | '.join(parts) or 'Không có đối tượng cần che'
+        h, w = img.shape[:2]
+        self._set_file_progress(100, f'Hoàn thành ảnh: {out_path.name}')
+        self.status.setText(f'Đã che và lưu ảnh: {out_path.name}')
+        self.metrics.setText(
+            f'File ảnh: {in_path.name} ({w}x{h}) | Thời gian AI: {elapsed_ms:.1f} ms\n'
+            f'Phát hiện: {counts_str}\nĐã lưu: {out_path}'
+        )
+
+    def _on_image_file_error(self, err_msg: str):
+        if self.image_file_worker is not None:
+            self.image_file_worker.deleteLater()
+            self.image_file_worker = None
+        self.editable(True)
+        self.file_progress.hide()
+        self.status.setText(f'Lỗi khi xử lý ảnh: {err_msg}')
+
     def process_video_file(self):
-        if self.worker is not None or self.video_file_worker is not None:
+        if self.worker is not None or self.image_file_worker is not None or self.video_file_worker is not None:
             self.status.setText('Vui lòng dừng camera/tiến trình hiện tại trước.')
             return
         if not any(c.isChecked() for c in self.checks.values()):
@@ -666,17 +770,21 @@ class WebcamWindow(QMainWindow):
         if not file_path:
             return
         try:
-            from privacy_vision.pipeline import PrivacyPipeline
             from privacy_vision.processing.tracking import RegionTracker
+            config = self.create_pipeline_config()
             out_dir = self.models_dir.parent / 'outputs' / 'videos'
             out_dir.mkdir(parents=True, exist_ok=True)
             out_path = out_dir / f'{Path(file_path).stem}_redacted_{datetime.now():%Y%m%d_%H%M%S}.mp4'
 
             self.editable(False)
             self.stop_button.setEnabled(True)
+            self.snapshot_button.setEnabled(False)
+            self.record_button.setEnabled(False)
+            self._set_file_progress(0, f'Đang chuẩn bị video: {Path(file_path).name}')
             self.status.setText(f'Đang che video: {Path(file_path).name}...')
             self.video_file_worker = VideoFileWorker(
-                file_path, out_path, PrivacyPipeline(self.create_pipeline_config()), RegionTracker(), self
+                file_path, out_path, tracker=RegionTracker(), parent=self,
+                config=config, pipeline_factory=self._get_or_create_pipeline,
             )
             self.video_file_worker.progress.connect(self._on_video_file_progress)
             self.video_file_worker.finished_signal.connect(self._on_video_file_finished)
@@ -684,31 +792,50 @@ class WebcamWindow(QMainWindow):
             self.video_file_worker.start()
         except Exception as e:
             self.editable(True)
+            self.file_progress.hide()
             self.status.setText(f'Lỗi cấu hình xử lý video: {e}')
 
     def _on_video_file_progress(self, current, total, fps, elapsed, frame):
-        pct = (current / total * 100.0) if total > 0 else 0.0
-        self.status.setText(f'Đang che video: {current}/{total} frames ({pct:.1f}%) | {fps:.1f} FPS')
+        if total > 0:
+            pct = min(100.0, current / total * 100.0)
+            self._set_file_progress(int(round(pct)), f'Đang che video ({current}/{total} frames)')
+            self.status.setText(f'Đang che video: {current}/{total} frames ({pct:.1f}%) | {fps:.1f} FPS')
+        else:
+            self._set_file_progress(0, f'Đang che video ({current} frames)...', indeterminate=True)
+            self.status.setText(f'Đang che video: {current} frames | {fps:.1f} FPS')
         if frame is not None:
             self.last_frame = frame.copy()
             self._set_preview_frame(self.last_frame)
 
     def _on_video_file_finished(self, report):
-        self.video_file_worker = None
+        if self.video_file_worker is not None:
+            self.video_file_worker.deleteLater()
+            self.video_file_worker = None
         self.editable(True)
         out_name = Path(report['output_path']).name
-        self.status.setText(f'Hoàn thành che video! Đã lưu: {out_name}')
+        if report.get('interrupted'):
+            cur_pct = self.file_progress.value() if self.file_progress.maximum() > 0 else 0
+            self._set_file_progress(cur_pct, f'Đã dừng video ({report["frames_processed"]} frames)')
+            self.status.setText(f'Đã dừng che video! Đã lưu: {out_name}')
+        else:
+            self._set_file_progress(100, f'Hoàn thành video: {out_name}')
+            self.status.setText(f'Hoàn thành che video! Đã lưu: {out_name}')
         self.metrics.setText(
             f'Xử lý: {report["frames_processed"]} frames ({report["total_time_seconds"]:.1f}s) | '
             f'Tốc độ: {report["processing_fps"]:.1f} FPS\nĐã lưu: {report["output_path"]}'
         )
 
     def _on_video_file_error(self, err_msg):
-        self.video_file_worker = None
+        if self.video_file_worker is not None:
+            self.video_file_worker.deleteLater()
+            self.video_file_worker = None
         self.editable(True)
+        self.file_progress.hide()
         self.status.setText(f'Lỗi khi che video: {err_msg}')
 
     def refresh(self):
+        if self.worker is None:
+            return
         item, status = self.buffer.take()
         if status != 'Đang xử lý':
             self.status.setText(status)
@@ -764,10 +891,10 @@ class WebcamWindow(QMainWindow):
             if getattr(item, 'vcam_active', False):
                 dev_str = getattr(item, 'vcam_device', '') or self.vcam_broadcaster.device_name
                 self.vcam_badge.setText(f'VCam: {dev_str} (Live)')
-                self.vcam_badge.setStyleSheet('color: #22c55e; font-size: 11px; font-weight: bold;')
+                self._set_vcam_badge_active(True)
             elif not self.virtual_cam_check.isChecked():
                 self.vcam_badge.setText('VCam: Tắt')
-                self.vcam_badge.setStyleSheet('color: #a1a1aa; font-size: 11px;')
+                self._set_vcam_badge_active(False)
 
             vcam_active = getattr(item, 'vcam_active', False) or self.vcam_broadcaster.is_active
             vcam_stat = f' | VCam: Live ({getattr(item, "vcam_device", "") or self.vcam_broadcaster.device_name})' if vcam_active else ''
@@ -790,6 +917,8 @@ class WebcamWindow(QMainWindow):
             self.toggle_recording()
         if self.vcam_broadcaster is not None:
             self.vcam_broadcaster.stop()
+        if self.image_file_worker is not None and self.image_file_worker.isRunning():
+            self.image_file_worker.wait(1000)
         if self.video_file_worker is not None and self.video_file_worker.isRunning():
             self.video_file_worker.requestInterruption()
             self.video_file_worker.wait(1000)

@@ -14,14 +14,14 @@ def _apply_roi_effect(roi: np.ndarray, mode: str, pixel_size: int) -> np.ndarray
 
 
 def redact(image: np.ndarray, detections, mode: str = "black", pixel_size: int = 16) -> np.ndarray:
-    """Áp dụng hiệu ứng che mờ (black, blur, pixelate) lên các vùng phát hiện trên ảnh.
+    """Áp dụng hiệu ứng che mờ (black, blur, pixelate) hoặc giữ nguyên (none) lên các vùng phát hiện trên ảnh.
 
     Xử lý theo các thành phần liên thông của mặt nạ (connected components),
     luôn lấy mẫu từ ảnh gốc để tránh hiện tượng làm mờ lặp tích lũy.
     """
-    if mode not in ("black", "blur", "pixelate"):
+    if mode not in ("black", "blur", "pixelate", "none"):
         raise ValueError("Chế độ che mờ không hợp lệ")
-    if not detections:
+    if mode == "none" or not detections:
         return image.copy()
     if pixel_size < 2:
         pixel_size = 16

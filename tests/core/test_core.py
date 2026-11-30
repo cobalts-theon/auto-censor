@@ -37,6 +37,17 @@ def test_redaction(mode):
     assert r.detections[0].bbox == (0,0,8,8)
     assert im.any()
 
+
+def test_redaction_none_preserves_image_and_returns_copy():
+    im = np.random.default_rng(5).integers(0, 256, (20, 20, 3), dtype=np.uint8)
+    rows = [Detection('face', 0, 'face', .9, (2, 2, 10, 10))]
+    p, _ = make_pipeline('none', rows=rows)
+    r = p.process(im)
+    np.testing.assert_array_equal(r.image, im)
+    assert not np.shares_memory(r.image, im)
+    assert len(r.detections) == 1
+    assert r.detections[0].bbox == (2, 2, 10, 10)
+
 @pytest.mark.parametrize('source',['face','plate','card','cccd'])
 def test_enabled_empty_tiny(source):
     p,d = make_pipeline(source=source)

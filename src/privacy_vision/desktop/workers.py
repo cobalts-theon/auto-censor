@@ -1,12 +1,15 @@
 """Tiến trình nền (Worker Threads) cho PrivacyVision Desktop.
 
-Quản lý luồng webcam thời gian thực (WebcamWorker) và luồng xử lý video ngoại tuyến (VideoFileWorker)
-trong các QThread riêng biệt để đảm bảo giao diện đồ họa chính không bị giật lag (Zero-freeze UI).
+Quản lý luồng webcam thời gian thực (WebcamWorker), luồng xử lý ảnh tĩnh (ImageFileWorker)
+và luồng xử lý video ngoại tuyến (VideoFileWorker) trong các QThread riêng biệt để đảm bảo
+giao diện đồ họa chính không bị giật lag (Zero-freeze UI).
 """
 from functools import partial
 from pathlib import Path
+from time import perf_counter
 from uuid import uuid4
 import sys
+import cv2
 from PySide6.QtCore import QThread, Signal
 
 from .session import run_session
@@ -17,17 +20,7 @@ class WebcamWorker(QThread):
     """Tiến trình nền nhận luồng hình ảnh từ camera và thực thi pipeline bảo vệ quyền riêng tư."""
 
     def __init__(self, config, camera, buffer, parent=None, camera_options=None, vcam_broadcaster=None, pipeline_factory=None):
-        """Khởi tạo worker camera.
-
-        Args:
-            config: Cấu hình PipelineConfig.
-            camera: Chỉ số cổng camera (int) hoặc chuỗi đường dẫn video/thiết bị.
-            buffer: Bộ đệm PreviewBuffer để trao đổi khung hình với giao diện Qt.
-            parent: Đối tượng cha Qt.
-            camera_options: Cấu hình tham số phần cứng CameraOptions (FPS, độ phân giải, phơi sáng).
-            vcam_broadcaster: Bộ phát webcam ảo VirtualCamBroadcaster (Meet/Zoom).
-            pipeline_factory: Hàm tạo/lấy PrivacyPipeline (tùy chọn, hỗ trợ cache/pre-warm).
-        """
+        """Khởi tạo worker camera."""
         super().__init__(parent)
         self.session_id = uuid4().hex
         self.config = config
@@ -58,6 +51,58 @@ class WebcamWorker(QThread):
         )
 
 
+class ImageFileWorker(QThread):
+    """Tiến trình nền xử lý che mờ ảnh tĩnh kèm cập nhật tiến trình phần trăm (%)."""
+
+    # Tín hiệu phát tiến độ: (phan_tram, thong_diep_buoc)
+    progress = Signal(int, str)
+    finished_signal = Signal(dict)
+    error_signal = Signal(str)
+
+    def __init__(self, input_path, output_path, config, pipeline_factory=None, parent=None):
+        super().__init__(parent)
+        self.input_path = Path(input_path)
+        self.output_path = Path(output_path)
+        self.config = config
+        self.pipeline_factory = pipeline_factory
+
+    def run(self):
+        """Đọc ảnh, chạy pipeline AI, lưu kết quả và phát tiến trình từng giai đoạn."""
+        try:
+            self.progress.emit(10, 'Đang đọc file ảnh...')
+            img = cv2.imread(str(self.input_path))
+            if img is None:
+                raise ValueError(f'Không thể đọc file ảnh: {self.input_path.name}')
+
+            self.progress.emit(35, 'Đang nạp mô hình AI...')
+            if self.pipeline_factory is not None:
+                pipeline = self.pipeline_factory(self.config)
+            else:
+                from privacy_vision.pipeline import PrivacyPipeline
+                pipeline = PrivacyPipeline(self.config)
+
+            self.progress.emit(65, 'Đang nhận diện và che đối tượng...')
+            t0 = perf_counter()
+            result = pipeline.process(img)
+            elapsed_ms = (perf_counter() - t0) * 1000.0
+
+            self.progress.emit(90, 'Đang lưu ảnh kết quả...')
+            self.output_path.parent.mkdir(parents=True, exist_ok=True)
+            if not cv2.imwrite(str(self.output_path), result.image):
+                raise OSError(f'Không thể lưu file ảnh: {self.output_path.name}')
+
+            self.progress.emit(100, 'Hoàn thành xử lý ảnh')
+            self.finished_signal.emit({
+                'image': result.image.copy(),
+                'detections': list(result.detections),
+                'elapsed_ms': elapsed_ms,
+                'input_path': str(self.input_path),
+                'output_path': str(self.output_path),
+            })
+        except Exception as e:
+            self.error_signal.emit(str(e))
+
+
 class VideoFileWorker(QThread):
     """Tiến trình nền xử lý che mờ từng khung hình của file video ngoại tuyến theo lô."""
 
@@ -66,20 +111,15 @@ class VideoFileWorker(QThread):
     finished_signal = Signal(dict)
     error_signal = Signal(str)
 
-    def __init__(self, input_path, output_path, pipeline, tracker=None, parent=None):
-        """Khởi tạo worker xử lý file video.
-
-        Args:
-            input_path: Đường dẫn file video đầu vào.
-            output_path: Đường dẫn file video đầu ra đã che.
-            pipeline: Đối tượng PrivacyPipeline.
-            tracker: Bộ bám vết RegionTracker (tùy chọn).
-            parent: Đối tượng cha Qt.
-        """
+    def __init__(self, input_path, output_path, pipeline=None, tracker=None, parent=None,
+                 config=None, pipeline_factory=None):
+        """Khởi tạo worker xử lý file video."""
         super().__init__(parent)
         self.input_path = Path(input_path)
         self.output_path = Path(output_path)
         self.pipeline = pipeline
+        self.config = config
+        self.pipeline_factory = pipeline_factory
         self.tracker = tracker
         self._interrupted = False
 
@@ -93,6 +133,14 @@ class VideoFileWorker(QThread):
         try:
             from privacy_vision.cli.video import process_video
 
+            pipeline = self.pipeline
+            if pipeline is None:
+                if self.pipeline_factory is not None:
+                    pipeline = self.pipeline_factory(self.config)
+                else:
+                    from privacy_vision.pipeline import PrivacyPipeline
+                    pipeline = PrivacyPipeline(self.config)
+
             def cb(current, total, fps, elapsed, frame=None):
                 if self._interrupted or self.isInterruptionRequested():
                     return False
@@ -102,10 +150,11 @@ class VideoFileWorker(QThread):
             report = process_video(
                 self.input_path,
                 self.output_path,
-                self.pipeline,
+                pipeline,
                 tracker=self.tracker,
                 progress_callback=cb
             )
+            report['interrupted'] = bool(self._interrupted or self.isInterruptionRequested())
             self.finished_signal.emit(report)
         except Exception as e:
             self.error_signal.emit(str(e))

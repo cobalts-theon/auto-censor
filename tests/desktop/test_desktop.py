@@ -217,6 +217,15 @@ def test_desktop_live_settings_update(qapp, tmp_path):
     w.mode.setCurrentText('blur')
     assert w.worker.config.mode == 'blur'
 
+    w.mode.setCurrentText('Không che')
+    assert w.worker.config.mode == 'none'
+    assert w.create_pipeline_config().mode == 'none'
+    assert w.row_pixel_widget.isHidden()
+
+    w.mode.setCurrentText('pixelate')
+    assert w.worker.config.mode == 'pixelate'
+    assert not w.row_pixel_widget.isHidden()
+
     w.document_confidence.setValue(0.45)
     doc_cfg = w.worker.config.document_detector_config
     if doc_cfg is not None:
@@ -254,4 +263,133 @@ def test_desktop_virtual_cam_toggle(qapp, tmp_path):
     assert 'Tắt' in w.vcam_badge.text()
 
     w.close()
+
+
+def test_desktop_dark_light_theme_toggle(qapp, tmp_path):
+    from privacy_vision.desktop.theme import DARK_STYLESHEET, LIGHT_STYLESHEET, get_icon
+
+    w = window.WebcamWindow(tmp_path)
+    assert w.theme == 'dark'
+    assert w.styleSheet() == DARK_STYLESHEET
+    assert w.theme_button.width() <= 34
+    assert w.theme_button.height() <= 34
+    assert 'Sáng' in w.theme_button.toolTip()
+
+    # Nút chuyển giao diện vẫn bật khi đang chạy phiên (editable=False)
+    w.editable(False)
+    assert w.theme_button.isEnabled()
+    w.editable(True)
+
+    # Bấm chuyển sang Light mode
+    w.theme_button.click()
+    assert w.theme == 'light'
+    assert w.styleSheet() == LIGHT_STYLESHEET
+    assert 'Tối' in w.theme_button.toolTip()
+
+    # Bấm chuyển lại Dark mode
+    w.theme_button.click()
+    assert w.theme == 'dark'
+    assert w.styleSheet() == DARK_STYLESHEET
+
+    # Biểu tượng sun/moon và màu icon theo theme khác nhau
+    dark_img = get_icon('start', 'dark').pixmap(32, 32).toImage()
+    light_img = get_icon('start', 'light').pixmap(32, 32).toImage()
+    assert not get_icon('sun', 'dark').pixmap(32, 32).isNull()
+    assert not get_icon('moon', 'light').pixmap(32, 32).isNull()
+    assert dark_img != light_img
+
+    w.close()
+
+
+def test_desktop_image_file_progress_bar(qapp, tmp_path, monkeypatch):
+    import cv2
+    import numpy as np
+    from types import SimpleNamespace
+    from privacy_vision.schemas import Detection
+
+    src_img = tmp_path / 'sample.png'
+    cv2.imwrite(str(src_img), np.full((60, 80, 3), 120, dtype=np.uint8))
+
+    class FakePipeline:
+        def process(self, img):
+            return SimpleNamespace(
+                image=img.copy(),
+                detections=[Detection('face', 0, 'face', 0.9, (5, 5, 25, 25))],
+            )
+
+    w = window.WebcamWindow(tmp_path)
+    assert w.file_progress.isHidden()
+
+    monkeypatch.setattr(window.QFileDialog, 'getOpenFileName', staticmethod(lambda *a, **kw: (str(src_img), '')))
+    monkeypatch.setattr(w, '_get_or_create_pipeline', lambda cfg: FakePipeline())
+
+    seen_percents = []
+    orig_on_prog = w._on_image_file_progress
+
+    def track_prog(pct, msg):
+        seen_percents.append(pct)
+        orig_on_prog(pct, msg)
+
+    monkeypatch.setattr(w, '_on_image_file_progress', track_prog)
+
+    w.process_image_file()
+    deadline = time.monotonic() + 3
+    while w.image_file_worker is not None and time.monotonic() < deadline:
+        qapp.processEvents()
+        time.sleep(0.005)
+    qapp.processEvents()
+
+    assert w.image_file_worker is None
+    assert 100 in seen_percents and len(seen_percents) >= 3
+    assert not w.file_progress.isHidden()
+    assert w.file_progress.value() == 100
+    assert w.tbl_face.text() == '1'
+    assert w.tbl_total.text() == '1'
+    assert 'Đã che và lưu ảnh' in w.status.text()
+
+    # Timer refresh() khi không bật camera không được xóa kết quả ảnh/tiến trình
+    w.refresh()
+    assert not w.file_progress.isHidden()
+    assert w.file_progress.value() == 100
+    assert not w.preview.pixmap().isNull()
+
+    w.close()
+
+
+def test_desktop_video_file_progress_bar(qapp, tmp_path):
+    import numpy as np
+
+    w = window.WebcamWindow(tmp_path)
+    assert w.file_progress.isHidden()
+
+    frame = np.full((60, 80, 3), 90, dtype=np.uint8)
+    w._on_video_file_progress(25, 100, 20.0, 1.2, frame)
+    assert not w.file_progress.isHidden()
+    assert w.file_progress.maximum() == 100
+    assert w.file_progress.value() == 25
+    assert '25/100' in w.file_progress.text()
+
+    # Trường hợp video không có tổng số frame -> indeterminate (0..0)
+    w._on_video_file_progress(12, 0, 18.0, 0.7, None)
+    assert w.file_progress.minimum() == 0 and w.file_progress.maximum() == 0
+
+    # Hoàn thành -> 100%
+    w._on_video_file_finished({
+        'output_path': str(tmp_path / 'out.mp4'),
+        'frames_processed': 100,
+        'total_time_seconds': 5.0,
+        'processing_fps': 20.0,
+    })
+    assert w.file_progress.maximum() == 100
+    assert w.file_progress.value() == 100
+    assert not w.file_progress.isHidden()
+
+    # Lỗi -> ẩn thanh tiến trình
+    w._on_video_file_error('lỗi giả lập')
+    assert w.file_progress.isHidden()
+    assert 'Lỗi khi che video' in w.status.text()
+
+    w.close()
+
+
 
